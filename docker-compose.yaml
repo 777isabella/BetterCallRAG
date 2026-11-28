@@ -418,6 +418,8 @@ services:
     networks:
       - backend
     restart: unless-stopped
+    env_file:
+      - .env
     environment:
       # Dense retrieval
       DENSE_EMBEDDING_URL: ${DENSE_EMBEDDING_URL:-http://llama-swap:8080/v1/embeddings}

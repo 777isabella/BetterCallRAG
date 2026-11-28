@@ -263,22 +263,55 @@ def collapse_by_entity(points, limit=None):
     return ranked[:limit] if limit else ranked
 
 
-def balanced_person_evidence(question, person_id, profile_k=3, research_k=5, candidates=32, fill_to=None): 
+# RETRIEVAL_POOL_V1: first-stage pool is always larger than the final result count.
+#   Query -> BM25 top 2N + Dense top 2N -> RRF top 2N -> BGE rerank all, keep 1.5N
+#         -> entity dedup -> return top N
+POOL_MULT = float(os.environ.get("RETRIEVAL_POOL_MULT", "2.0"))
+RERANK_KEEP_MULT = float(os.environ.get("RERANK_KEEP_MULT", "1.5"))
+MAX_POOL = int(os.environ.get("RETRIEVAL_MAX_POOL", "400"))
+
+
+def pool_sizes(final_n):
+    """Stage sizes for a requested final result count N."""
+    import math
+    n = max(1, int(final_n))
+    pool = min(MAX_POOL, max(n, math.ceil(n * POOL_MULT)))
+    keep = min(pool, max(n, math.ceil(n * RERANK_KEEP_MULT)))
+    return {"final": n, "prefetch": pool, "rrf": pool, "rerank_keep": keep}
+
+
+def retrieve(query, final_n, flt=None, pre_rerank_filter=None):
+    """Shared retrieval pipeline. Returns (points, stats).
+
+    pre_rerank_filter: optional callable applied to RRF candidates before reranking
+    (e.g. department scoping) so the reranker never wastes slots on dropped points.
+    """
+    sizes = pool_sizes(final_n)
+    candidates = hybrid(query, k=sizes["rrf"], prefetch=sizes["prefetch"], flt=flt)
+    stats = {**sizes, "rrf_returned": len(candidates)}
+    if pre_rerank_filter:
+        candidates = pre_rerank_filter(candidates)
+    stats["after_scope"] = len(candidates)
+    if not candidates:
+        stats.update(reranked=0, kept=0, returned=0)
+        return [], stats
+    ranked = rerank(query, candidates, top_n=len(candidates))   # score the whole pool
+    kept = ranked[: sizes["rerank_keep"]]
+    points = collapse_by_entity(kept, sizes["final"])
+    if len(points) < sizes["final"]:
+        # Dedup removed too much: top up from the rest of the reranked pool.
+        points = collapse_by_entity(ranked, sizes["final"])
+    stats.update(reranked=len(ranked), kept=len(kept), returned=len(points))
+    return points, stats
+
+
+def balanced_person_evidence(question, person_id, profile_k=3, research_k=5, candidates=32, fill_to=None):
     """Retrieve stated profile data and demonstrated research separately."""
     profile_filter = build_filter(types=PROFILE_TYPES, people=[person_id])
     research_filter = build_filter(types=RESEARCH_TYPES, people=[person_id])
-
-    profile = rerank(
-        question,
-        hybrid(question, k=candidates, prefetch=max(80, candidates), flt=profile_filter),
-        top_n=candidates,
-    )
-    research = rerank(
-        question,
-        hybrid(question, k=candidates, prefetch=max(80, candidates), flt=research_filter),
-        top_n=candidates,
-    )
-
+    want = max(fill_to or 0, profile_k + research_k)
+    profile, _ = retrieve(question, max(profile_k, want), flt=profile_filter)
+    research, _ = retrieve(question, max(research_k, want), flt=research_filter)
     # BALANCED_FILL_V1: guaranteed quotas first, then fill with best remaining evidence
     profile_all = collapse_by_entity(profile)
     research_all = collapse_by_entity(research)
@@ -487,17 +520,14 @@ def main():
             people=[person["person_id"]] if person else None,
             funded_only=args.funded,
         )
-        candidates = hybrid(
-            args.query,
-            k=max(args.candidates, args.k),
-            prefetch=max(80, args.candidates),
-            flt=point_filter,
-        )
-        points = rerank(
-            args.query,
-            candidates,
-            top_n=len(candidates) if args.faculty else args.k,
-        )
+        if args.faculty:
+            sizes = pool_sizes(max(args.candidates, args.k))
+            candidates = hybrid(args.query, k=sizes["rrf"], prefetch=sizes["prefetch"], flt=point_filter)
+            points = rerank(args.query, candidates, top_n=len(candidates))
+        else:
+            points, stats = retrieve(args.query, args.k, flt=point_filter)
+            print(f"[pool] prefetch={stats['prefetch']} rrf={stats['rrf_returned']} "
+                  f"reranked={stats['reranked']} kept={stats['kept']} returned={stats['returned']}")
         if RERANK_URL and args.min_score:
             points = [p for p in points if point_score(p) >= args.min_score]
 

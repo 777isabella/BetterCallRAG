@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""UTRGV Research Portfolio web API v1.7."""
+"""UTRGV Research Portfolio web API v1.8."""
 import time,asyncio,json,os,re,sys,uuid,sqlite3
 from datetime import datetime,timezone
 from pathlib import Path
@@ -152,8 +152,10 @@ def _retrieve_query_points(q,depts,people,types,mode,limit,since,grant_status,sp
                            investigator_role,publication_type,refereed,has_abstract):
     """One retrieval pipeline for zero, one, or multiple selected faculty.
 
-    The UI Result limit is the hard candidate maximum BEFORE reranking. Retrieval,
-    filtering, reranking, and entity collapsing never intentionally expand beyond it.
+    RETRIEVAL_POOL_V1: the UI Result limit is the FINAL count N.
+      BM25 top 2N + Dense top 2N -> RRF 2N -> scope -> BGE rerank, keep 1.5N -> entity dedup -> N
+    FILTERS_IN_QDRANT_V1: every dropdown filter is applied inside Qdrant, before RRF,
+    so filters never shrink the candidate pool after the fact.
     """
     depts=list(depts or []) or None
     person_ids=[p["person_id"] for p in (people or [])]
@@ -161,7 +163,6 @@ def _retrieve_query_points(q,depts,people,types,mode,limit,since,grant_status,sp
     allowed=dept_member_ids(depts) if depts else None
     if depts and not allowed:
         return [],allowed,{"scope_note":f"No validated roster members found for: {', '.join(depts)}."}
-
     flt=R.build_filter(
         types=types or None,
         depts=depts,
@@ -170,6 +171,7 @@ def _retrieve_query_points(q,depts,people,types,mode,limit,since,grant_status,sp
         funded_only=False,
     )
     must=list((flt or {"must":[]}).get("must",[]))
+    must_not=[]
     if allowed and not person_ids:
         must.append({"key":"person_ids","match":{"any":sorted(allowed)}})
     if grant_status:
@@ -177,45 +179,41 @@ def _retrieve_query_points(q,depts,people,types,mode,limit,since,grant_status,sp
     if sponsor:
         must.append({"key":"sponsor","match":{"value":sponsor}})
     if publication_type:
-        must.append({"key":"type","match":{"value":publication_type}})
+        # Payload key differs between ingest versions; accept either.
+        must.append({"should":[
+            {"key":"type","match":{"value":publication_type}},
+            {"key":"publication_type","match":{"value":publication_type}},
+        ]})
     if refereed is not None:
         must.append({"key":"refereed","match":{"value":refereed}})
-    flt={"must":must} if must else None
-
-    # Result limit is the candidate ceiling BEFORE reranking for every question type.
-    candidates=R.hybrid(q,k=limit,prefetch=limit,flt=flt)
-    candidates=scope_points(candidates,allowed,since)[:limit]
-
+    if has_abstract is True:
+        must_not.append({"is_empty":{"key":"abstract"}})
+    elif has_abstract is False:
+        must.append({"is_empty":{"key":"abstract"}})
     if investigator_role:
-        candidates=[
-            x for x in candidates
-            if any(
-                c.get("role")==investigator_role
-                and (
-                    not selected_ids
-                    or c.get("person_id") in selected_ids
-                    or (allowed is not None and c.get("person_id") in allowed)
-                    or not c.get("person_id")
-                )
-                for c in x.get("payload",{}).get("contributors",[])
-            )
-        ][:limit]
-    if has_abstract is not None:
-        candidates=[
-            x for x in candidates
-            if bool(x.get("payload",{}).get("abstract"))==has_abstract
-        ][:limit]
+        scope_ids=sorted(selected_ids or allowed or [])
+        inner=[{"key":"role","match":{"value":investigator_role}}]
+        if scope_ids:
+            inner.append({"key":"person_id","match":{"any":scope_ids}})
+        must.append({"should":[
+            {"nested":{"key":"contributors","filter":{"must":inner}}},
+            {"key":"role","match":{"value":investigator_role}},
+        ]})
+    flt={}
+    if must:flt["must"]=must
+    if must_not:flt["must_not"]=must_not
+    flt=flt or None
 
-    points=R.rerank(q,candidates,top_n=min(limit,len(candidates))) if candidates else []
-    points=R.collapse_by_entity(points,limit)
-
+    points,stats=R.retrieve(
+        q,limit,flt=flt,
+        pre_rerank_filter=lambda pts:scope_points(pts,allowed,since),
+    )
     # For multiple faculty, deterministic collaboration evidence outranks otherwise
-    # similar evidence involving fewer selected faculty. Python's stable sort keeps
-    # reranker order for equal overlap counts.
+    # similar evidence involving fewer selected faculty (stable sort keeps rerank order).
     if len(selected_ids)>1:
         points=sorted(points,key=lambda x:_selected_overlap(x,selected_ids),reverse=True)
+    return points,allowed,{"retrieval":stats}
 
-    return points,allowed,{}
 
 def _multi_answer_question(q,people,points):
     names=[p["display_name"] for p in people]
@@ -256,6 +254,21 @@ def _multi_answer_question(q,people,points):
 def query_people(q,depts,people,types,mode,limit,since,grant_status,sponsor,
                  investigator_role,publication_type,refereed,has_abstract):
     """Execute evidence/faculty/answer modes using the shared retrieval pipeline."""
+    if mode=="faculty":
+        # Rank faculty uses the shared faculty scorer (same as Team Match); it does its own
+        # retrieval, so skip the evidence pipeline. Only departments and limit apply here.
+        allowed_rank=dept_member_ids(depts) if depts else None
+        if depts and not allowed_rank:
+            return {"kind":"evidence","sources":[],"scope_note":f"No validated roster members found for: {', '.join(depts)}."}
+        rows=R.rank_faculty(None,top=limit,allowed_person_ids=allowed_rank,query=q)
+        return {
+            "kind":"faculty",
+            "faculty":[
+                {"score":score,"person_id":fid,"name":name,
+                 "evidence":[source(x,i+1,allowed_rank) for i,x in enumerate(ev)]}
+                for score,fid,name,ev in rows
+            ],
+        }
     points,allowed,meta=_retrieve_query_points(
         q,depts,people,types,mode,limit,since,grant_status,sponsor,
         investigator_role,publication_type,refereed,has_abstract,
@@ -263,29 +276,13 @@ def query_people(q,depts,people,types,mode,limit,since,grant_status,sponsor,
     if meta.get("scope_note"):
         return {"kind":"evidence","sources":[],**meta}
 
-    if mode=="faculty":
-        allowed_rank=allowed if allowed is not None else R.department_member_ids(depts)
-        rows=R.rank_faculty(None,top=limit,allowed_person_ids=allowed_rank,query=q)        
-        return {
-            "kind":"faculty",
-            "faculty":[
-                {"score":score,"person_id":fid,"name":name,
-                 "evidence":[source(x,i+1,allowed) for i,x in enumerate(ev)]}
-                for score,fid,name,ev in rows
-            ],
-        }
 
     # Evidence mode is terminal: never call an answer model.
-    if mode=="evidence":
-        return {
-            "kind":"evidence",
-            "sources":[source(x,i+1,allowed) for i,x in enumerate(points)],
-        }
-
     if mode!="answer":
         return {
             "kind":"evidence",
             "sources":[source(x,i+1,allowed) for i,x in enumerate(points)],
+            "retrieval":meta.get("retrieval"),
         }
 
     person_obj=R.resolve_person(people[0]["person_id"]) if len(people)==1 else None
@@ -302,11 +299,12 @@ def query_people(q,depts,people,types,mode,limit,since,grant_status,sponsor,
 
     answer=R.ask(ask_q,points,person=person_obj) if points else None
     if not answer:
-        return {"kind":"evidence","sources":[source(x,i+1,allowed) for i,x in enumerate(points)]}
+        return {"kind":"evidence","sources":[source(x,i+1,allowed) for i,x in enumerate(points)],"retrieval":meta.get("retrieval")}
     return {
         "kind":"answer",
         "answer":answer,
         "sources":[source(x,i+1,allowed) for i,x in enumerate(points)],
+        "retrieval":meta.get("retrieval"),
     }
 
 class QueryRequest(BaseModel):

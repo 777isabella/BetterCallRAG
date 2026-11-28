@@ -48,7 +48,7 @@ def _fetch_people():
             """
             MATCH (p:Person)-[:MEMBER_OF]->(dep:Department)
             RETURN p.person_id AS person_id,
-                   coalesce(p.display_name, p.name, p.full_name) AS name,
+                   coalesce(p.display_name, p.name) AS name,
                    coalesce(p.aliases, []) AS aliases,
                    collect(DISTINCT dep.slug) AS departments
             """,
