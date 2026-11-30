@@ -323,20 +323,53 @@ class SavedResearchRequest(BaseModel):
     answer: str
     sources: list[dict] = Field(default_factory=list)
 
-class JobRequest(BaseModel):department:str;action:Literal["discover","fetch","build","dry_run","apply","validate","auto_ingest"];confirmation:str|None=None
+class JobRequest(BaseModel):
+    department:str
+    action:Literal["discover","fetch","build","dry_run","apply","validate","auto_ingest","keywords"]
+    confirmation:str|None=None
+    keywords:bool=False   # KG_KEYWORDS_UI_V1: optional AI keyword step after auto_ingest/apply
 
 def jobcmd(r):
     cfg=str(ensure_config(r.department).relative_to(ROOT));py=[sys.executable]
-    m={"discover":["src/research_portfolio/ledger/discover_faculty.py","--config",cfg],"fetch":["src/research_portfolio/ledger/fetch_profiles.py","--config",cfg],"build":["src/research_portfolio/ledger/build_ledger.py","--config",cfg],"dry_run":["src/research_portfolio/run_department.py","--config",cfg,"--skip-discover","--skip-fetch"],"validate":["-m","research_portfolio.workflow.validate_department","--config",cfg],"apply":["-m","research_portfolio.workflow.safe_run_department","--config",cfg,"--skip-discover","--skip-fetch","--apply"],"auto_ingest":["-m","research_portfolio.workflow.safe_run_department","--config",cfg,"--apply"]}
+    m={"discover":["src/research_portfolio/ledger/discover_faculty.py","--config",cfg],"fetch":["src/research_portfolio/ledger/fetch_profiles.py","--config",cfg],"build":["src/research_portfolio/ledger/build_ledger.py","--config",cfg],"dry_run":["src/research_portfolio/run_department.py","--config",cfg,"--skip-discover","--skip-fetch"],"validate":["-m","research_portfolio.workflow.validate_department","--config",cfg],"apply":["-m","research_portfolio.workflow.safe_run_department","--config",cfg,"--skip-discover","--skip-fetch","--apply"],"auto_ingest":["-m","research_portfolio.workflow.safe_run_department","--config",cfg,"--apply"],"keywords":keyword_cmd(r.department)[1:]}
     return py+m[r.action]
+# KG_KEYWORDS_UI_V1: optional evidence-keyword enrichment
+KEYWORD_MODULE=os.getenv("KG_KEYWORD_JOB_MODULE","research_portfolio.enrichment.keywords")
+def keyword_cmd(slug):
+    return [sys.executable,"-m",KEYWORD_MODULE,"--department",slug,"--apply"]
+def job_steps(r):
+    """Ordered (label, command, required) steps. The keyword step is optional: it only
+    runs after a successful write, and its failure never fails the ingest."""
+    steps=[(r.action,jobcmd(r),True)]
+    if r.keywords and r.action in ("auto_ingest","apply"):
+        steps.append(("keywords",keyword_cmd(r.department),False))
+    return steps
 async def execute(j,c):
-    x=JOBS[j];x["status"]="running";p=await asyncio.create_subprocess_exec(*c,cwd=ROOT,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.STDOUT);x["pid"]=p.pid
-    while True:
-        l=await p.stdout.readline()
-        if not l:break
-        x["log"]=(x["log"]+l.decode(errors="replace"))[-100000:]
-    rc=await p.wait();x["status"]="succeeded" if rc==0 else "failed";x["return_code"]=rc;CACHE["rows"]=None
-
+    """Run one command, or a list of (label, command, required) steps in order."""
+    x=JOBS[j];x["status"]="running";x.setdefault("warnings",[])
+    steps=c if c and isinstance(c[0],tuple) else [("job",c,True)]
+    status="succeeded"
+    for n,(label,cmd,required) in enumerate(steps,1):
+        if x.get("status")=="cancelled":return
+        if len(steps)>1:
+            x["step"]=label
+            x["log"]=(x["log"]+f"\n===== step {n}/{len(steps)}: {label}{'' if required else ' (optional)'} =====\n")[-100000:]
+        p=await asyncio.create_subprocess_exec(*cmd,cwd=ROOT,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.STDOUT);x["pid"]=p.pid
+        while True:
+            l=await p.stdout.readline()
+            if not l:break
+            x["log"]=(x["log"]+l.decode(errors="replace"))[-100000:]
+        rc=await p.wait()
+        if x.get("status")=="cancelled":return
+        if required:
+            x["return_code"]=rc
+            if rc!=0:status="failed";break
+        elif rc!=0:
+            x["warnings"].append(f"{label} step failed (exit {rc}); ingest result is unaffected")
+            x["log"]=(x["log"]+f"\n[warning] optional step '{label}' failed with exit {rc}\n")[-100000:]
+        else:
+            x[f"{label}_status"]="succeeded"
+    x["status"]=status;x["step"]=None;CACHE["rows"]=None
 @app.get("/")
 def home():return FileResponse(STATIC/"index.html")
 @app.get("/api/options")
@@ -825,8 +858,8 @@ def faculty_match(query:str,team_size:str="auto",top_people:int=50,top_teams:int
 @app.post("/api/jobs")
 async def jobs(r:JobRequest):
     if _batch_active():raise HTTPException(409,"An all-departments batch ingest is running; cancel it or wait")  # BATCH_INGEST_V1
-    if r.action in ("apply","auto_ingest") and r.confirmation!=f"APPLY {r.department}":raise HTTPException(400,f"Type APPLY {r.department}")
-    c=jobcmd(r);j=uuid.uuid4().hex[:12];JOBS[j]={"status":"queued","log":"","department":r.department};asyncio.create_task(execute(j,c));return {"job_id":j,"department":r.department}
+    if r.action in ("apply","auto_ingest","keywords") and r.confirmation!=f"APPLY {r.department}":raise HTTPException(400,f"Type APPLY {r.department}")
+    c=job_steps(r);j=uuid.uuid4().hex[:12];JOBS[j]={"status":"queued","log":"","department":r.department};asyncio.create_task(execute(j,c));return {"job_id":j,"department":r.department}
 @app.get("/api/jobs/{j}")
 def getjob(j:str):return JOBS.get(j) or (_ for _ in ()).throw(HTTPException(404,"Unknown job"))
 
@@ -853,6 +886,7 @@ class BatchRequest(BaseModel):
     order:Literal["size_asc","size_desc","name"]="size_asc"
     timeout_minutes:int=180
     stop_after_failures:int=0         # 0 = never stop early
+    keywords:bool=False               # KG_KEYWORDS_UI_V1
     confirmation:str|None=None
 def _now():return datetime.now(timezone.utc).isoformat(timespec="seconds")
 def _batch_public(b):
@@ -908,7 +942,7 @@ async def _batch_run(b):
             slug=it["slug"];it["status"]="running";it["started"]=_now();b["active_slug"]=slug;b["job_id"]=None;_batch_save()
             t0=time.monotonic()
             try:
-                c=jobcmd(JobRequest(department=slug,action="auto_ingest",confirmation=f"APPLY {slug}"))
+                c=job_steps(JobRequest(department=slug,action="auto_ingest",confirmation=f"APPLY {slug}",keywords=bool(b.get("keywords"))))
             except HTTPException as e:
                 it.update(status="failed",error=str(e.detail),finished=_now(),seconds=0);fails+=1;_batch_save();continue
             j=uuid.uuid4().hex[:12];JOBS[j]={"status":"queued","log":"","department":slug,"batch_id":b["id"]}
@@ -931,7 +965,7 @@ async def _batch_run(b):
             elif st=="succeeded":it["status"]="unvalidated"
             elif st=="timeout":it["status"]="timeout"
             else:it["status"]="failed"
-            it.update(return_code=JOBS[j].get("return_code"),finished=_now(),seconds=round(time.monotonic()-t0),validated=valid,log_tail=(JOBS[j].get("log") or "")[-6000:])
+            it.update(warnings=JOBS[j].get("warnings") or [],return_code=JOBS[j].get("return_code"),finished=_now(),seconds=round(time.monotonic()-t0),validated=valid,log_tail=(JOBS[j].get("log") or "")[-6000:])
             CACHE["rows"]=None
             if it["status"] in ("failed","unvalidated","timeout"):
                 fails+=1
@@ -961,7 +995,7 @@ async def batch_start(r:BatchRequest):
     if not plan:raise HTTPException(400,"No departments match this plan")
     b={"id":uuid.uuid4().hex[:12],"status":"queued","created":_now(),"finished":None,"scope":r.scope,"min_members":r.min_members,
        "order":r.order,"timeout_minutes":max(5,min(r.timeout_minutes,24*60)),"stop_after_failures":max(0,r.stop_after_failures),
-       "cancel":False,"stop_reason":None,"active_slug":None,"job_id":None,
+       "cancel":False,"stop_reason":None,"active_slug":None,"job_id":None,"keywords":r.keywords,
        "items":[{"slug":x["slug"],"name":x["name"],"count":x["count"],"status":"queued"} for x in plan]}
     BATCH["current"]=b;_batch_save();BATCH["task"]=asyncio.create_task(_batch_run(b))
     return _batch_public(b)
