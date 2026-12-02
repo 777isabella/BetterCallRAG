@@ -1,4 +1,4 @@
-# Local ResearcherRAG
+# Local BetterCallRAG
 
 Faculty research portfolio from Digital Measures -> Neo4j (graph) + Qdrant (hybrid BM25 + dense search).
 Departments are loaded one at a time; shared people/publications/grants are deduplicated across departments.
