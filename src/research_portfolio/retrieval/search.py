@@ -289,6 +289,14 @@ def retrieve(query, final_n, flt=None, pre_rerank_filter=None):
     sizes = pool_sizes(final_n)
     candidates = hybrid(query, k=sizes["rrf"], prefetch=sizes["prefetch"], flt=flt)
     stats = {**sizes, "rrf_returned": len(candidates)}
+    # KG_EXPAND_V1: add records linked through query keywords, before reranking.
+    try:
+        from research_portfolio.retrieval import graph_expand as _GX
+        _extra, stats["graph"] = _GX.expand_candidates(
+            query, flt, sizes["final"], hybrid, {str(c.get("id")) for c in candidates})
+        candidates = candidates + _extra
+    except Exception as _exc:
+        stats["graph"] = {"error": type(_exc).__name__}
     if pre_rerank_filter:
         candidates = pre_rerank_filter(candidates)
     stats["after_scope"] = len(candidates)

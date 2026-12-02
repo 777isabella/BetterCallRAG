@@ -372,6 +372,20 @@ async def execute(j,c):
     x["status"]=status;x["step"]=None;CACHE["rows"]=None
 @app.get("/")
 def home():return FileResponse(STATIC/"index.html")
+# LEADERSHIP_VIEW_V1
+def _env_on(name):
+    return os.getenv(name, "").strip().lower() in ("1", "true", "yes", "on")
+@app.get("/api/ui-config")
+def ui_config():
+    return {"leadership_only": _env_on("LEADERSHIP_ONLY"), "read_only": _env_on("READ_ONLY")}
+@app.middleware("http")
+async def _read_only_guard(request, call_next):
+    p = request.url.path
+    if _env_on("READ_ONLY") and request.method not in ("GET", "HEAD", "OPTIONS") and (
+            p.startswith("/api/jobs") or (p.startswith("/api/batch-ingest") and not _env_on("ALLOW_BATCH_INGEST"))):
+        from fastapi.responses import JSONResponse
+        return JSONResponse({"detail": "This deployment is read-only."}, status_code=403)
+    return await call_next(request)
 @app.get("/api/options")
 def options():return {"evidence_types":TYPES}
 @app.get("/api/departments")

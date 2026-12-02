@@ -19,3 +19,5 @@ tei_data/
 *vllm_storage/
 
 *.db
+
+data/

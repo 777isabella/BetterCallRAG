@@ -168,13 +168,25 @@ def ensure_collection(dim, recreate=False):
         for f in fields:
             check(requests.put(f"{url}/index?wait=true", json={"field_name": f, "field_schema": schema}, timeout=60))
 
+def _clean_payload(p):
+    """QDRANT_PAYLOAD_CLEAN_V1: drop graph-only kw_* fields; store Neo4j dates/times as ISO text."""
+    out = {}
+    for k, v in p.items():
+        if k.startswith("kw_"):
+            continue
+        if hasattr(v, "iso_format"):          # neo4j.time.DateTime / Date / Time
+            v = v.iso_format()
+        out[k] = v
+    return out
+
 def upsert(chunks, run, batch=64):
     for i in range(0, len(chunks), batch):
         part = chunks[i:i + batch]
         vecs = embed([c["text"] for c in part])                     # documents: no query prefix
         check(requests.put(f"{QDRANT}/collections/{COLL}/points?wait=true", json={"points": [
-            {"id": c["id"], "payload": {**c["payload"], "ingest_run": run},
-             "vector": {"default": v, "bm25": bm25(c["text"])}} for c, v in zip(part, vecs)]}, timeout=300))
+            # {"id": c["id"], "payload": {**c["payload"], "ingest_run": run},
+            {"id": c["id"], "payload": {**_clean_payload(c["payload"]), "ingest_run": run},
+            "vector": {"default": v, "bm25": bm25(c["text"])}} for c, v in zip(part, vecs)]}, timeout=300))
         print(f"  upserted {min(i + batch, len(chunks))}/{len(chunks)}", flush=True)
 
 def _by_ids(ids, size=500):

@@ -499,6 +499,69 @@ def team_score(team, areas, collab, area_best=None):
     return scores, signals, coverage
 
 
+# KG_MATCH_V1: demonstrated-expertise boost from (:Person)-[:WORKS_ON]->(:Keyword)
+KG_MATCH_ENABLED = os.getenv("KG_MATCH_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
+KG_MATCH_WEIGHT = max(0.0, min(1.0, float(os.getenv("KG_MATCH_WEIGHT", "0.3"))))
+KG_MATCH_SCALE = max(0.05, float(os.getenv("KG_MATCH_SCALE", "1.0")))
+KG_MATCH_MAX_KEYWORD_PEOPLE = int(os.getenv("KG_MATCH_MAX_KEYWORD_PEOPLE", "100"))
+KG_MATCH_SINGLE_WORD_MAX_PEOPLE = int(os.getenv("KG_MATCH_SINGLE_WORD_MAX_PEOPLE", "25"))
+
+
+def _kg_area_boost(areas, pids, area_scores):
+    """Boost area_scores[pid][area] in place. Returns {pid: {area: evidence}}."""
+    evidence = {}
+    pids = [p for p in pids if p]
+    if not KG_MATCH_ENABLED or KG_MATCH_WEIGHT <= 0 or not areas or not pids:
+        return evidence
+    try:
+        from research_portfolio.retrieval.graph_expand import longest_matches, query_spans
+        db = os.getenv("NEO4J_DATABASE", "neo4j")
+        with driver() as d:
+            for area in areas:
+                # Longest-match within each source text, so 'compounds' never
+                # matches when 'volatile organic compounds' does.
+                terms = {}
+                for text in (area.get("name", ""), area.get("search_query", "")):
+                    spans = query_spans(text)
+                    if not spans:
+                        continue
+                    found, _, _ = d.execute_query(
+                        "UNWIND $n AS n MATCH (k:Keyword {norm:n}) RETURN k.norm AS norm",
+                        n=[s["norm"] for s in spans], database_=db)
+                    for s in longest_matches(spans, {r["norm"] for r in found}):
+                        terms[s["norm"]] = max(terms.get(s["norm"], 0), s["words"])
+                if not terms:
+                    continue
+                rows, _, _ = d.execute_query("""
+                    UNWIND $terms AS t
+                    MATCH (k:Keyword {norm: t.norm})
+                    WHERE coalesce(k.people, 0) <= $max_people
+                      AND (t.words > 1 OR coalesce(k.people, 0) <= $single_max)
+                    MATCH (p:Person)-[r:WORKS_ON]->(k)
+                    WHERE p.person_id IN $pids
+                    WITH p, k, r, t, 1.0 / log(2.0 + coalesce(k.people, 1)) AS idf
+                    WITH p, sum(coalesce(r.weight, 1.0) * idf * (1.0 + 0.25 * (t.words - 1))) AS raw,
+                         sum(r.works) AS works,
+                         collect(k.name) AS kws
+                    RETURN p.person_id AS pid, raw, works, kws[..8] AS kws
+                    """, terms=[{"norm": n, "words": w} for n, w in terms.items()],
+                    pids=pids, max_people=KG_MATCH_MAX_KEYWORD_PEOPLE,
+                    single_max=KG_MATCH_SINGLE_WORD_MAX_PEOPLE, database_=db)
+                name = area["name"]
+                for r in rows:
+                    kw = 1.0 - math.exp(-float(r["raw"] or 0.0) / KG_MATCH_SCALE)
+                    base = float(area_scores[r["pid"]].get(name, 0.0))
+                    new = base + KG_MATCH_WEIGHT * kw * (1.0 - base)
+                    area_scores[r["pid"]][name] = round(new, 4)
+                    evidence.setdefault(r["pid"], {})[name] = {
+                        "keywords": r["kws"], "works": r["works"],
+                        "keyword_score": round(kw, 4),
+                        "base": round(base, 4), "boost": round(new - base, 4)}
+    except Exception as exc:  # graph unavailable -> unchanged retrieval scores
+        print(f"[kg-match] skipped: {type(exc).__name__}: {exc}", flush=True)
+    return evidence
+
+
 def rank_individuals(query, department=None, top_people=50, allowed_person_ids=None,
                      areas=None, max_areas=None, area_top_faculty=None):
     """SHARED_INDIVIDUAL_RANKING_V1: the one individual ranking used by both
@@ -547,6 +610,7 @@ def rank_individuals(query, department=None, top_people=50, allowed_person_ids=N
                 seen.add(ranked[i]["person_id"])
                 pool.append(ranked[i]["person_id"])
 
+    kw_evidence = _kg_area_boost(areas, pool[:top_people], area_scores)  # KG_MATCH_V1
     faculty = []
     for pid in pool[:top_people]:
         scores = {x["name"]: area_scores[pid].get(x["name"], 0.0)
@@ -569,6 +633,8 @@ def rank_individuals(query, department=None, top_people=50, allowed_person_ids=N
             "score": round(best, 4),
         })
     faculty.sort(key=lambda x: (x["overall_score"], x["best_fit"]), reverse=True)
+    for f in faculty:  # KG_MATCH_V1
+        f["keyword_evidence"] = kw_evidence.get(f["person_id"], {})
     return areas, faculty, pool
 
 
