@@ -1,0 +1,500 @@
+name: better-call-rag
+
+networks:
+  backend:
+
+volumes:
+  qdrant_data:
+  neo4j_data:
+
+# =============================================================================
+# Reusable service definitions
+# =============================================================================
+
+x-vllm-common: &vllm-common
+  image: ${VLLM_IMAGE:-vllm/vllm-openai:v0.33.0}
+  networks:
+    - backend
+  volumes:
+    - ./vllm_storage/huggingface:/root/.cache/huggingface
+    - ./vllm/health-stub.py:/opt/health-stub.py:ro
+  gpus: all
+  ipc: host
+  entrypoint: ["/bin/sh", "-c"]
+  healthcheck:
+    test:
+      [
+        "CMD",
+        "python3",
+        "-c",
+        "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"
+      ]
+    interval: 15s
+    timeout: 5s
+    retries: 40
+    start_period: 600s
+
+x-sleep-init: &sleep-init
+  image: python:3.12-alpine
+  networks:
+    - backend
+  restart: "no"
+
+# =============================================================================
+# Services
+# =============================================================================
+
+services:
+
+  # ===========================================================================
+  # Chat model - vLLM (runs a no-GPU health stub when CHAT_PLATFORM != vllm)
+  # ===========================================================================
+
+  vllm-chat:
+    <<: *vllm-common
+    container_name: better-call-rag-vllm-chat
+    ports:
+      - "127.0.0.1:${VLLM_CHAT_PORT:-18001}:8000"
+    environment:
+      # Must be repeated here: '<<' merge does not combine environment maps.
+      VLLM_SERVER_DEV_MODE: "1"
+      CHAT_PLATFORM: ${CHAT_PLATFORM:-vllm}
+      VLLM_CHAT_MODEL: ${VLLM_CHAT_MODEL:-google/gemma-4-12B-it-qat-w4a16-ct}
+      VLLM_CHAT_SERVED_MODEL: ${VLLM_CHAT_SERVED_MODEL:-gemma4-12b}
+      VLLM_CHAT_MAX_MODEL_LEN: ${VLLM_CHAT_MAX_MODEL_LEN:-25000}
+      VLLM_CHAT_GPU_UTIL: ${VLLM_CHAT_GPU_UTIL:-0.75}
+    command:
+      - |
+        if [ "$$CHAT_PLATFORM" != "vllm" ]; then
+          echo "Chat platform is $$CHAT_PLATFORM; vLLM chat disabled (health stub)."
+          exec python3 /opt/health-stub.py
+        fi
+        echo "Chat platform is vllm; starting $$VLLM_CHAT_MODEL"
+        exec vllm serve "$$VLLM_CHAT_MODEL" \
+          --served-model-name "$$VLLM_CHAT_SERVED_MODEL" \
+          --enable-sleep-mode \
+          --max-model-len "$$VLLM_CHAT_MAX_MODEL_LEN" \
+          --max-num-seqs 2 \
+          --max-num-batched-tokens 4096 \
+          --gpu-memory-utilization "$$VLLM_CHAT_GPU_UTIL" \
+          --kv-cache-dtype fp8 \
+          --enforce-eager \
+          --limit-mm-per-prompt '{"image":0,"audio":0}' \
+          --enable-auto-tool-choice \
+          --tool-call-parser gemma4 \
+          --reasoning-parser gemma4 \
+          --chat-template examples/tool_chat_template_gemma4.jinja
+
+  vllm-chat-sleep-init:
+    <<: *sleep-init
+    depends_on:
+      vllm-chat:
+        condition: service_healthy
+    command:
+      - python
+      - -c
+      - |
+        import urllib.request
+        req = urllib.request.Request("http://vllm-chat:8000/sleep?level=1", data=b"", method="POST")
+        with urllib.request.urlopen(req, timeout=120) as r:
+            print("Chat vLLM sleep:", r.status)
+
+  # ===========================================================================
+  # Decision model - vLLM (health stub when DECISION_PLATFORM != vllm)
+  # ===========================================================================
+
+  vllm-decision:
+    <<: *vllm-common
+    container_name: better-call-rag-vllm-decision
+    ports:
+      - "127.0.0.1:${VLLM_DECISION_PORT:-18003}:8000"
+    environment:
+      VLLM_SERVER_DEV_MODE: "1"
+      DECISION_PLATFORM: ${DECISION_PLATFORM:-vllm}
+      VLLM_DECISION_MODEL: ${VLLM_DECISION_MODEL:-Cloudflare/clef-flash}
+      VLLM_DECISION_SERVED_MODEL: ${VLLM_DECISION_SERVED_MODEL:-clef-flash-vllm}
+      VLLM_DECISION_MAX_MODEL_LEN: ${VLLM_DECISION_MAX_MODEL_LEN:-4096}
+      VLLM_DECISION_GPU_UTIL: ${VLLM_DECISION_GPU_UTIL:-0.70}
+    depends_on:
+      vllm-chat-sleep-init:
+        condition: service_completed_successfully
+    command:
+      - |
+        if [ "$$DECISION_PLATFORM" != "vllm" ]; then
+          echo "Decision platform is $$DECISION_PLATFORM; vLLM decision disabled (health stub)."
+          exec python3 /opt/health-stub.py
+        fi
+        echo "Decision platform is vllm; starting $$VLLM_DECISION_MODEL"
+        exec vllm serve "$$VLLM_DECISION_MODEL" \
+          --served-model-name "$$VLLM_DECISION_SERVED_MODEL" \
+          --runner pooling \
+          --max-model-len "$$VLLM_DECISION_MAX_MODEL_LEN" \
+          --gpu-memory-utilization "$$VLLM_DECISION_GPU_UTIL" \
+          --quantization fp8_per_tensor \
+          --enforce-eager \
+          --enable-sleep-mode
+
+  vllm-decision-sleep-init:
+    <<: *sleep-init
+    depends_on:
+      vllm-decision:
+        condition: service_healthy
+    command:
+      - python
+      - -c
+      - |
+        import urllib.request
+        req = urllib.request.Request("http://vllm-decision:8000/sleep?level=1", data=b"", method="POST")
+        with urllib.request.urlopen(req, timeout=120) as r:
+            print("Decision vLLM sleep:", r.status)
+
+  # ===========================================================================
+  # Ollama - embeddings always; chat/decision when platform=ollama
+  # ===========================================================================
+
+  ollama:
+    image: ${OLLAMA_IMAGE:-ollama/ollama:0.40.16}
+    container_name: better-call-rag-ollama
+    networks:
+      - backend
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:11434:11434"
+    volumes:
+      - ./ollama_storage:/root/.ollama
+    environment:
+      OLLAMA_KEEP_ALIVE: "-1"
+      OLLAMA_MAX_LOADED_MODELS: "2"
+      # OpenAI-compatible requests cannot set num_ctx; this is the only knob.
+      OLLAMA_CONTEXT_LENGTH: ${OLLAMA_CONTEXT_LENGTH:-4096}
+    gpus: all
+    healthcheck:
+      # Server up is enough; do not require a model to exist (fresh-volume deadlock).
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    depends_on:
+      vllm-decision-sleep-init:
+        condition: service_completed_successfully
+
+  ollama-init:
+    image: ${OLLAMA_IMAGE:-ollama/ollama:0.40.16}
+    container_name: better-call-rag-ollama-pull
+    networks:
+      - backend
+    restart: "no"
+    entrypoint: ["/bin/sh", "-ec"]
+    environment:
+      OLLAMA_HOST: http://ollama:11434      # pull through the main server
+      CHAT_PLATFORM: ${CHAT_PLATFORM:-vllm}
+      DECISION_PLATFORM: ${DECISION_PLATFORM:-vllm}
+      DENSE_EMBED_PLATFORM: ${DENSE_EMBED_PLATFORM:-ollama}
+      DENSE_EMBEDDING_MODEL: ${DENSE_EMBEDDING_MODEL:-mxbai-embed-large:335m}
+      OLLAMA_CHAT_MODEL: ${OLLAMA_CHAT_MODEL:-gemma4:12b}
+      OLLAMA_DECISION_MODEL: ${OLLAMA_DECISION_MODEL:-clef-flash:9b}
+    command:
+      - |
+        for p in "$$CHAT_PLATFORM" "$$DECISION_PLATFORM"; do
+          case "$$p" in vllm|ollama) ;; *) echo "ERROR: platform '$$p' must be vllm or ollama" >&2; exit 1 ;; esac
+        done
+        ensure_model() {
+          model="$$1"
+          if ollama list | awk 'NR>1 {print $$1}' | grep -Fxq "$$model"; then
+            echo "$$model already installed"
+          else
+            echo "Pulling $$model"
+            ollama pull "$$model"
+          fi
+        }
+        [ "$$DENSE_EMBED_PLATFORM" = "ollama" ] && ensure_model "$$DENSE_EMBEDDING_MODEL"
+        [ "$$CHAT_PLATFORM" = "ollama" ] && ensure_model "$$OLLAMA_CHAT_MODEL"
+        [ "$$DECISION_PLATFORM" = "ollama" ] && ensure_model "$$OLLAMA_DECISION_MODEL"
+        echo "ollama-init done"
+    depends_on:
+      ollama:
+        condition: service_healthy
+
+  # ===========================================================================
+  # Reranker - Hugging Face TEI
+  # ===========================================================================
+
+  reranker:
+    image: ${TEI_IMAGE:-ghcr.io/huggingface/text-embeddings-inference:120-1.9}
+    container_name: better-call-rag-reranker
+    networks:
+      - backend
+    restart: unless-stopped
+    command:
+      - --model-id
+      - ${RERANK_MODEL}
+      - --port
+      - "80"
+    environment:
+      HF_TOKEN: ${HF_TOKEN:-}
+    volumes:
+      - ./tei_data:/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "bash -c 'exec 3<>/dev/tcp/127.0.0.1/80 && printf \"GET /health HTTP/1.1\\r\\nHost: x\\r\\nConnection: close\\r\\n\\r\\n\" >&3 && grep -q \"200 OK\" <&3'"
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 120s
+    gpus: all
+    depends_on:
+      vllm-decision-sleep-init:
+        condition: service_completed_successfully
+
+  # ===========================================================================
+  # Qdrant
+  # ===========================================================================
+
+  qdrant:
+    image: ${QDRANT_IMAGE:-qdrant/qdrant:v1.20.2}
+    networks:
+      - backend
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${QDRANT_PORT:-6333}:6333"
+    volumes:
+      - qdrant_data:/qdrant/storage
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "bash",
+          "-c",
+          "exec 3<>/dev/tcp/127.0.0.1/6333 && echo -e 'GET /readyz HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q 'HTTP/1.1 200' <&3"
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 4
+
+  qdrant-init:
+    image: curlimages/curl:8.12.1
+    networks:
+      - backend
+    depends_on:
+      qdrant:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        until curl -fsS http://qdrant:6333/readyz >/dev/null; do
+          echo "Waiting for Qdrant..."
+          sleep 2
+        done
+        for collection in \
+          "${QDRANT_COLLECTION}" \
+          "${QDRANT_TEST_COLLECTION}"
+        do
+          if curl -fsS "http://qdrant:6333/collections/$${collection}" >/dev/null; then
+            echo "Collection $${collection} already exists"
+          else
+            echo "Creating collection $${collection}"
+            curl -fsS \
+              -X PUT \
+              "http://qdrant:6333/collections/$${collection}" \
+              -H "Content-Type: application/json" \
+              -d '{"vectors":{"default":{"distance":"Cosine","size":${DENSE_EMBED_DIMENSION:-1024}}},"sparse_vectors":{"bm25":{"modifier":"idf"}}}'
+            echo
+          fi
+        done
+
+  # ===========================================================================
+  # Neo4j
+  # ===========================================================================
+
+  neo4j:
+    image: ${NEO4J_IMAGE:-neo4j:2026.10.2-community-ubi10}
+    container_name: better-call-rag-neo4j
+    networks:
+      - backend
+    restart: unless-stopped
+    ports:
+      - "7474:7474"
+      - "7687:7687"
+    volumes:
+      - neo4j_data:/data
+    environment:
+      NEO4J_AUTH: ${NEO4J_USERNAME:?missing}/${NEO4J_PASSWORD:?missing}
+      NEO4J_dbms_default__database: "neo4j"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - 'PORT_HEX="$(printf ''%04X'' 7687)"; cat /proc/net/tcp /proc/net/tcp6 2>/dev/null | grep -q ":$${PORT_HEX} "'
+      interval: 10s
+      timeout: 3s
+      retries: 120
+      start_period: 10s
+
+  # ===========================================================================
+  # llama-swap - routing and GPU swapping
+  # ===========================================================================
+
+  llama-swap:
+    image: ${LLAMA_SWAP_IMAGE:-ghcr.io/mostlygeek/llama-swap:unified-cuda13}
+    container_name: better-call-rag-llama-swap
+    networks:
+      - backend
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${LLAMA_SWAP_PORT:-9292}:8080"
+    volumes:
+      - ./llama-swap/config.yaml:/etc/llama-swap/config/config.yaml:ro
+      - ./llama-swap/ollama-keeper.sh:/app/ollama-keeper.sh:ro
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl -fsS http://127.0.0.1:8080/v1/models >/dev/null || exit 1"
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
+    environment:
+      # Read by config.yaml via ${env.NAME}
+      OLLAMA_URL: http://ollama:11434
+      VLLM_CHAT_URL: http://vllm-chat:8000
+      VLLM_DECISION_URL: http://vllm-decision:8000
+      VLLM_CHAT_SERVED_MODEL: ${VLLM_CHAT_SERVED_MODEL:-gemma4-12b}
+      VLLM_DECISION_SERVED_MODEL: ${VLLM_DECISION_SERVED_MODEL:-clef-flash-vllm}
+      OLLAMA_CHAT_MODEL: ${OLLAMA_CHAT_MODEL:-gemma4:12b}
+      OLLAMA_DECISION_MODEL: ${OLLAMA_DECISION_MODEL:-clef-flash:9b}
+      DENSE_EMBEDDING_MODEL: ${DENSE_EMBEDDING_MODEL:-mxbai-embed-large:335m}
+      RERANK_MODEL: ${RERANK_MODEL:-BAAI/bge-reranker-v2-m3}
+    depends_on:
+      ollama:
+        condition: service_healthy
+      ollama-init:
+        condition: service_completed_successfully
+      vllm-chat-sleep-init:
+        condition: service_completed_successfully
+      vllm-decision-sleep-init:
+        condition: service_completed_successfully
+      reranker:
+        condition: service_healthy
+
+  # ===========================================================================
+  # Warm the chat model THROUGH llama-swap so it tracks the awake state
+  # (replaces vllm-chat-wake-init)
+  # ===========================================================================
+
+  llm-warmup:
+    image: curlimages/curl:8.12.1
+    networks:
+      - backend
+    restart: "no"
+    environment:
+      CHAT_MODEL: chat-${CHAT_PLATFORM:-vllm}
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        until curl -fsS http://llama-swap:8080/v1/models >/dev/null; do sleep 2; done
+        echo "Warming $$CHAT_MODEL via llama-swap"
+        curl -fsS --max-time 900 http://llama-swap:8080/v1/chat/completions \
+          -H "Content-Type: application/json" \
+          -d "{\"model\":\"$$CHAT_MODEL\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":1}" >/dev/null
+        echo "Chat model ready"
+    depends_on:
+      llama-swap:
+        condition: service_healthy
+
+  # ===========================================================================
+  # ResearchRAG application
+  # ===========================================================================
+
+  user_app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    user: "1000:1000"
+    networks:
+      - backend
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      # Dense retrieval
+      DENSE_EMBEDDING_URL: ${DENSE_EMBEDDING_URL:-http://llama-swap:8080/v1/embeddings}
+      DENSE_EMBEDDING_MODEL: ${DENSE_EMBEDDING_MODEL:-mxbai-embed-large:335m}
+      EMBED_API: ${EMBED_API:-openai}
+      BM25_AVG_LEN: ${BM25_AVG_LEN:-70}
+
+      # Chat - model ID derived from platform (llama-swap model ID)
+      CHAT_PLATFORM: ${CHAT_PLATFORM:-vllm}
+      CHAT_MODEL: chat-${CHAT_PLATFORM:-vllm}
+      CHAT_URL: ${CHAT_URL:-http://llama-swap:8080/v1/chat/completions}
+      CHAT_API: ${CHAT_API:-openai}
+      CHAT_NUM_CTX: ${CHAT_NUM_CTX:-20000}
+      CHAT_NUM_PREDICT: ${CHAT_NUM_PREDICT:-5000}
+      CHAT_MAX_SOURCE_CHARS: ${CHAT_MAX_SOURCE_CHARS:-6000}
+      ANSWER_GUARD_MODE: ${ANSWER_GUARD_MODE:-fallback}
+
+      # Decision - model ID derived from platform (llama-swap model ID)
+      DECISION_PLATFORM: ${DECISION_PLATFORM:-vllm}
+      DECISION_MODEL: decision-${DECISION_PLATFORM:-vllm}
+      DECISION_URL: ${DECISION_URL:-http://llama-swap:8080/v1/systemone}
+
+      # Reranker
+      RERANK_URL: ${RERANK_URL:-http://llama-swap:8080/rerank}
+      RERANK_MODEL: ${RERANK_MODEL}
+      RERANK_CANDIDATES: ${RERANK_CANDIDATES:-20}
+      RERANK_MIN_SCORE: ${RERANK_MIN_SCORE:-0.05}
+      RAG_TOP_K: ${RAG_TOP_K:-5}
+
+      # Qdrant
+      QDRANT_URL: ${QDRANT_URL:-http://qdrant:6333}
+      QDRANT_COLLECTION: ${QDRANT_COLLECTION:-researcher_rag}
+      QDRANT_TEST_COLLECTION: ${QDRANT_TEST_COLLECTION:-researcher_rag_smoke_test}
+
+      # Neo4j
+      NEO4J_URI: ${NEO4J_URI:-bolt://neo4j:7687}
+      NEO4J_USERNAME: ${NEO4J_USERNAME:?missing}
+      NEO4J_PASSWORD: ${NEO4J_PASSWORD:?missing}
+      NEO4J_DATABASE: ${NEO4J_DATABASE:-neo4j}
+
+      # External data
+      OPENALEX_MAILTO: ${OPENALEX_MAILTO:-}
+
+      # Application
+      PYTHONPATH: /app/src
+      RAG_REPO_ROOT: /app
+      RP_COLLECTION: ${RP_COLLECTION:-rp_chunks}
+    volumes:
+      - ./fastembed_cache:/cache/fastembed
+      - ./src:/app/src
+      - ./config:/app/config
+      - ./data:/app/data
+      - ./tests:/app/tests
+    working_dir: /app
+    command:
+      [
+        "python",
+        "-m",
+        "uvicorn",
+        "research_portfolio.web.app:app",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8080"
+      ]
+    ports:
+      - "127.0.0.1:${APP_PORT:-8080}:8080"
+    depends_on:
+      qdrant-init:
+        condition: service_completed_successfully
+      neo4j:
+        condition: service_healthy
+      llm-warmup:
+        condition: service_completed_successfully
+      reranker:
+        condition: service_healthy
+      ollama-init:
+        condition: service_completed_successfully

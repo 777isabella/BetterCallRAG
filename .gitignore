@@ -21,3 +21,5 @@ tei_data/
 *.db
 
 data/
+# Local environment backups
+.env.pre-separation
