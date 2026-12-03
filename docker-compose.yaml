@@ -1,4 +1,4 @@
-name: research-rag
+name: better-call-rag
 
 networks:
   backend:
@@ -52,7 +52,7 @@ services:
 
   vllm-chat:
     <<: *vllm-common
-    container_name: researchrag-vllm-chat
+    container_name: better-call-rag-vllm-chat
     ports:
       - "127.0.0.1:${VLLM_CHAT_PORT:-18001}:8000"
     environment:
@@ -105,7 +105,7 @@ services:
 
   vllm-decision:
     <<: *vllm-common
-    container_name: researchrag-vllm-decision
+    container_name: better-call-rag-vllm-decision
     ports:
       - "127.0.0.1:${VLLM_DECISION_PORT:-18003}:8000"
     environment:
@@ -154,7 +154,7 @@ services:
 
   ollama:
     image: ${OLLAMA_IMAGE:-ollama/ollama:0.40.16}
-    container_name: researchrag-ollama
+    container_name: better-call-rag-ollama
     networks:
       - backend
     restart: unless-stopped
@@ -181,7 +181,7 @@ services:
 
   ollama-init:
     image: ${OLLAMA_IMAGE:-ollama/ollama:0.40.16}
-    container_name: researchrag-ollama-pull
+    container_name: better-call-rag-ollama-pull
     networks:
       - backend
     restart: "no"
@@ -222,7 +222,7 @@ services:
 
   reranker:
     image: ${TEI_IMAGE:-ghcr.io/huggingface/text-embeddings-inference:120-1.9}
-    container_name: researchrag-reranker
+    container_name: better-call-rag-reranker
     networks:
       - backend
     restart: unless-stopped
@@ -312,7 +312,7 @@ services:
 
   neo4j:
     image: ${NEO4J_IMAGE:-neo4j:2026.10.2-community-ubi10}
-    container_name: researchrag-neo4j
+    container_name: better-call-rag-neo4j
     networks:
       - backend
     restart: unless-stopped
@@ -339,7 +339,7 @@ services:
 
   llama-swap:
     image: ${LLAMA_SWAP_IMAGE:-ghcr.io/mostlygeek/llama-swap:unified-cuda13}
-    container_name: researchrag-llama-swap
+    container_name: better-call-rag-llama-swap
     networks:
       - backend
     restart: unless-stopped
