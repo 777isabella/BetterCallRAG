@@ -12,12 +12,14 @@ services:
     environment:
       MINERU_MODEL_SOURCE: local
       MINERU_MODEL_SMALL_BACKEND: torch
-      MINERU_MODEL_VLM_ENGINE: vllm
+      MINERU_MODEL_VLM_ENGINE: llama-cpp
+      MINERU_LLAMA_CPP_BACKEND: cpu
       MINERU_TELEMETRY_DISABLED: "1"
 
     volumes:
       - ./data/documents:/documents:ro
       - ./data/parsed:/parsed
+      - ./data/mineru/models/MinerU2.5-Pro-2605-1.2B-GGUF:/root/.mineru/models/MinerU2.5-Pro-2605-1.2B-GGUF:ro
 
     ipc: host
 
