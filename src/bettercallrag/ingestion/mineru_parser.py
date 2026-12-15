@@ -146,6 +146,36 @@ def extract_doi(metadata: dict, pages: list[dict]) -> str | None:
 
     return None
 
+def classify_front_matter(text: str) -> str | None:
+    """Classify recognizable first-page front-matter text."""
+
+    cleaned = text.strip()
+
+    if not cleaned:
+        return None
+
+    if re.match(r"^keywords\s*:", cleaned, re.IGNORECASE):
+        return "keywords"
+
+    affiliation_pattern = (
+        r"\bDepartment\b|\bUniversity\b|\bCollege\b|"
+        r"\bInstitute\b|\be-mail\b|\bFellow ASME\b|"
+        r"\bMem\. ASME\b"
+    )
+
+    if (
+        re.search(r"\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b", cleaned)
+        or re.search(affiliation_pattern, cleaned, re.IGNORECASE)
+    ):
+        return "author_affiliation"
+
+    if (
+        len(cleaned) >= 250
+        and re.search(r"[.!?]", cleaned)
+    ):
+        return "abstract"
+
+    return None
 
 def make_id(document_id: str, page_number: int, block_index: int) -> str:
     """Generate a stable ID for an element."""
@@ -269,7 +299,7 @@ def parse_mineru_json(
     root_section_id: str | None = None
     # Maps section numbers to their corresponding Section element IDs.
     section_ids_by_number: dict[str, str] = {}
-
+    first_section_seen = False
     for page in pages:
         page_number = page.get("page_idx", 0) + 1
 
@@ -367,11 +397,32 @@ def parse_mineru_json(
                     current_unumbered_section_id = element_id
 
                 current_section_id = element_id
+                if block_type == "paragraph_title":
+                    first_section_seen = True
 
             # ---------------------------------------------------------
             # Embedded numbered headings inside ordinary text blocks
             # ---------------------------------------------------------
             elif block_type == "text":
+                # Classify recognizable first-page front matter.
+                if page_number == 1 and not first_section_seen:
+                    front_matter_role = classify_front_matter(
+                        searchable_text
+                    )
+
+                    if front_matter_role == "abstract":
+                        element_type = ElementType.ABSTRACT
+                        element_metadata["front_matter_role"] = "abstract"
+
+                    elif front_matter_role == "keywords":
+                        element_type = ElementType.KEYWORDS
+                        element_metadata["front_matter_role"] = "keywords"
+
+                    elif front_matter_role == "author_affiliation":
+                        element_metadata["front_matter_role"] = (
+                            "author_affiliation"
+                        )
+
                 embedded = split_embedded_section_heading(
                     searchable_text
                 )
@@ -424,7 +475,7 @@ def parse_mineru_json(
 
                     section_ids_by_number[number] = derived_section_id
                     current_section_id = derived_section_id
-
+                    first_section_seen = True
                     # Keep the original text element, but index only
                     # the paragraph rather than duplicating its heading.
                     searchable_text = paragraph
