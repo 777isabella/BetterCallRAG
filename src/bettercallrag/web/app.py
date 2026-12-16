@@ -15,3 +15,7 @@ def health():
         "status": "healthy",
         "application": "BetterCallRAG",
     }
+
+# BetterCallRAG folder-based UI starter
+from bettercallrag.web.bettercallrag_ui.router import router as ui_router
+app.include_router(ui_router)
