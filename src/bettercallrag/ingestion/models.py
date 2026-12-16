@@ -121,3 +121,38 @@ class ElementRecord(BaseModel):
     reference: ReferenceData | None = None
 
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+class ParagraphSource(BaseModel):
+    """Provenance for one original element in a reconstructed paragraph."""
+
+    element_id: str
+    page_number: int | None = None
+    source_page_index: int | None = None
+    block_index: int | None = None
+    bbox: tuple[float, float, float, float] | None = None
+    source_block_type: str | None = None
+
+
+class ReconstructedParagraph(BaseModel):
+    """A logical paragraph reconstructed from normalized source elements."""
+
+    paragraph_id: str
+    document_id: str
+
+    text: str
+
+    source_elements: list[ParagraphSource] = Field(
+        default_factory=list
+    )
+
+    page_numbers: list[int] = Field(
+        default_factory=list
+    )
+
+    section_id: str | None = None
+
+    reconstruction_method: str = "original"
+
+    metadata: dict[str, Any] = Field(
+        default_factory=dict
+    )
