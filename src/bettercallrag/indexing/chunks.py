@@ -8,6 +8,8 @@ from pydantic import BaseModel, Field
 
 class ChunkType(str, Enum):
     TEXT = "text"
+    ABSTRACT = "abstract"
+    KEYWORDS = "keywords"
     TABLE = "table"
     FIGURE = "figure"
     CHART = "chart"
