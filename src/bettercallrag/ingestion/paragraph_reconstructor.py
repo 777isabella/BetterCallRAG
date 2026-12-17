@@ -76,12 +76,37 @@ def has_incomplete_ending(text: str) -> bool:
     return last_word[-1].lower() in INCOMPLETE_ENDINGS
 
 
-def starts_with_lowercase(text: str) -> bool:
-    """Check whether a continuation begins with a lowercase letter."""
+def starts_with_continuation(text: str) -> bool:
+    """Recognize likely lowercase, citation, or numeric continuations."""
+
     cleaned = text.lstrip()
 
-    return bool(cleaned) and cleaned[0].islower()
+    if not cleaned:
+        return False
 
+    if cleaned[0].islower():
+        return True
+
+    # Citation prefixes, such as [7] or [7, 8].
+    if re.match(r"^\[\d+(?:\s*[,;]\s*\d+)*\]", cleaned):
+        return True
+
+    # Numeric prefixes, such as "0 wt %" or "0.5 wt %".
+    if re.match(r"^\d+(?:\.\d+)?(?=\s|%)", cleaned):
+        return True
+
+    return False
+
+def is_et_al_citation_continuation(
+    first_text: str,
+    second_text: str,
+) -> bool:
+    """Recognize an author abbreviation followed by a citation marker."""
+
+    return bool(
+        re.search(r"\bet\s+al\.\s*$", first_text.strip(), re.IGNORECASE)
+        and re.match(r"^\[\d+", second_text.lstrip())
+    )
 
 def is_left_to_right_column_transition(
     first: ElementRecord,
@@ -143,23 +168,199 @@ def can_reconstruct(
     if not first_text or not second_text:
         return False, evidence
 
-    if not has_incomplete_ending(first_text):
+    incomplete_ending = has_incomplete_ending(first_text)
+    citation_after_et_al = is_et_al_citation_continuation(
+        first_text,
+        second_text,
+    )
+
+    if not incomplete_ending and not citation_after_et_al:
         return False, evidence
 
-    evidence.append("incomplete_ending")
+    if incomplete_ending:
+        evidence.append("incomplete_ending")
+    else:
+        evidence.append("citation_after_et_al")
 
-    if not starts_with_lowercase(second_text):
+    if not starts_with_continuation(second_text):
         return False, evidence
 
-    evidence.append("lowercase_continuation")
+    if second_text.lstrip()[0].islower():
+        evidence.append("lowercase_continuation")
+    elif second_text.lstrip().startswith("["):
+        evidence.append("citation_prefixed_continuation")
+    else:
+        evidence.append("numeric_continuation")
 
     if not is_left_to_right_column_transition(first, second):
         return False, evidence
 
     evidence.append("left_to_right_column_transition")
-
     return True, evidence
 
+def can_reconstruct_across_pages(
+    first: ElementRecord,
+    second: ElementRecord,
+    intervening_elements: list[ElementRecord] | None = None,
+) -> tuple[bool, list[str]]:
+    """Determine whether two text fragments may continue across pages."""
+
+    evidence = []
+    intervening_elements = intervening_elements or []
+
+    if first.element_type != ElementType.TEXT:
+        return False, evidence
+
+    if second.element_type != ElementType.TEXT:
+        return False, evidence
+
+    if first.document_id != second.document_id:
+        return False, evidence
+
+    if first.section_id is None or first.section_id != second.section_id:
+        return False, evidence
+
+    if first.page_number is None or second.page_number is None:
+        return False, evidence
+
+    if second.page_number <= first.page_number:
+        return False, evidence
+
+    if first.metadata.get("source_block_type") != "text":
+        return False, evidence
+
+    if second.metadata.get("source_block_type") != "text":
+        return False, evidence
+
+    first_text = first.searchable_text.strip()
+    second_text = second.searchable_text.strip()
+
+    if not first_text or not second_text:
+        return False, evidence
+
+    incomplete_ending = has_incomplete_ending(first_text)
+    citation_after_et_al = is_et_al_citation_continuation(
+        first_text,
+        second_text,
+    )
+
+    if not incomplete_ending and not citation_after_et_al:
+        return False, evidence
+
+    if incomplete_ending:
+        evidence.append("incomplete_ending")
+    else:
+        evidence.append("citation_after_et_al")
+
+    if not starts_with_continuation(second_text):
+        return False, evidence
+
+    if second_text[0].islower():
+        evidence.append("lowercase_continuation")
+    elif second_text.startswith("["):
+        evidence.append("citation_prefixed_continuation")
+    else:
+        evidence.append("numeric_continuation")
+
+    evidence.append("cross_page_transition")
+
+    page_gap = second.page_number - first.page_number
+
+    if page_gap > 1:
+        expected_pages = set(
+            range(first.page_number + 1, second.page_number)
+        )
+
+        observed_pages = {
+            element.page_number
+            for element in intervening_elements
+            if element.page_number is not None
+        }
+
+        if not expected_pages.issubset(observed_pages):
+            return False, evidence
+
+        for element in intervening_elements:
+            if element.page_number not in expected_pages:
+                return False, evidence
+
+            if element.element_type in INTERVENING_TYPES:
+                continue
+
+            source_type = element.metadata.get("source_block_type")
+
+            if (
+                element.element_type == ElementType.TEXT
+                and source_type in {"aside_text", "footer", "header"}
+            ):
+                continue
+
+            return False, evidence
+
+        evidence.append("intervening_nonprose_only")
+
+    return True, evidence
+    
+def is_page_boundary_pair(
+    first: ElementRecord,
+    second: ElementRecord,
+    elements: list[ElementRecord],
+) -> bool:
+    """Check whether two fragments occupy the section's page boundaries."""
+
+    def is_ordinary_text(element: ElementRecord) -> bool:
+        return (
+            element.element_type == ElementType.TEXT
+            and element.metadata.get("source_block_type") == "text"
+            and element.section_id is not None
+        )
+
+    if not is_ordinary_text(first) or not is_ordinary_text(second):
+        return False
+
+    if first.section_id != second.section_id:
+        return False
+
+    if first.page_number is None or second.page_number is None:
+        return False
+
+    source_page_text = [
+        element
+        for element in elements
+        if (
+            is_ordinary_text(element)
+            and element.page_number == first.page_number
+            and element.section_id == first.section_id
+        )
+    ]
+
+    destination_page_text = [
+        element
+        for element in elements
+        if (
+            is_ordinary_text(element)
+            and element.page_number == second.page_number
+            and element.section_id == second.section_id
+        )
+    ]
+
+    source_page_text.sort(
+        key=lambda element: element.block_index
+        if element.block_index is not None else -1
+    )
+
+    destination_page_text.sort(
+        key=lambda element: element.block_index
+        if element.block_index is not None else -1
+    )
+
+    if not source_page_text or not destination_page_text:
+        return False
+
+    return (
+        source_page_text[-1].element_id == first.element_id
+        and destination_page_text[0].element_id == second.element_id
+    )
 
 def reconstruct_paragraphs(
     elements: list[ElementRecord],

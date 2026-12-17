@@ -5,7 +5,9 @@ import unittest
 from bettercallrag.ingestion.models import ElementRecord, ElementType
 from bettercallrag.ingestion.paragraph_reconstructor import (
     can_reconstruct,
+    can_reconstruct_across_pages,
     reconstruct_paragraphs,
+    starts_with_continuation,
 )
 
 
@@ -36,13 +38,13 @@ def make_text(
     )
 
 
-def make_visual(element_id, element_type):
+def make_visual(element_id, element_type, page=1):
     return ElementRecord(
         element_id=element_id,
         document_id=DOCUMENT_ID,
         element_type=element_type,
-        page_number=1,
-        source_page_index=0,
+        page_number=page,
+        source_page_index=page - 1,
         block_index=2,
         section_id=SECTION_ID,
     )
@@ -214,6 +216,156 @@ class TestReconstructParagraphs(unittest.TestCase):
             [],
         )
 
+class TestContinuationPrefixes(unittest.TestCase):
+
+    def test_lowercase_continuation(self):
+        self.assertTrue(
+            starts_with_continuation(
+                "hydroxyapatite nanoparticles improve the material."
+            )
+        )
+
+    def test_citation_prefixed_continuation(self):
+        self.assertTrue(
+            starts_with_continuation(
+                "[7], silica nanoparticles were incorporated."
+            )
+        )
+
+    def test_numeric_continuation(self):
+        self.assertTrue(
+            starts_with_continuation(
+                "0 wt % to 1 wt % increased conductivity."
+            )
+        )
+
+    def test_uppercase_sentence_is_not_continuation(self):
+        self.assertFalse(
+            starts_with_continuation(
+                "The material properties improved."
+            )
+        )
+
+    def test_empty_text_is_not_continuation(self):
+        self.assertFalse(starts_with_continuation(""))
+
+    def test_unrecognized_symbol_is_not_continuation(self):
+        self.assertFalse(
+            starts_with_continuation(
+                "@unexpected beginning"
+            )
+        )
+
+class TestCrossPageReconstruction(unittest.TestCase):
+
+    def setUp(self):
+        self.first = make_text(
+            "text_page_1",
+            "The highest elongation was achieved by",
+            page=1,
+            bbox=(0.10, 0.80, 0.49, 0.94),
+        )
+
+        self.second = make_text(
+            "text_page_2",
+            "hydroxyapatite nanoparticles improved elongation.",
+            page=2,
+            bbox=(0.10, 0.05, 0.49, 0.20),
+            block_index=1,
+        )
+
+    def test_lowercase_continuation_across_pages(self):
+        allowed, evidence = can_reconstruct_across_pages(
+            self.first,
+            self.second,
+        )
+        self.assertTrue(allowed)
+        self.assertIn("incomplete_ending", evidence)
+
+    def test_numeric_continuation_across_pages(self):
+        self.first.searchable_text = (
+            "The conductivity increased when the concentration increased from"
+        )
+        self.second.searchable_text = (
+            "0 wt % to 1 wt %, the conductivity increased."
+        )
+
+        allowed, evidence = can_reconstruct_across_pages(
+            self.first,
+            self.second,
+        )
+
+        self.assertTrue(allowed)
+        self.assertIn("numeric_continuation", evidence)
+
+    def test_table_only_intervening_page_is_allowed(self):
+        self.second.page_number = 3
+        self.second.source_page_index = 2
+
+        table = make_visual(
+            "table_page_2",
+            ElementType.TABLE,
+            page=2,
+        )
+
+        allowed, _ = can_reconstruct_across_pages(
+            self.first,
+            self.second,
+            intervening_elements=[table],
+        )
+
+        self.assertTrue(allowed)
+
+    def test_completed_sentence_is_not_merged(self):
+        self.first.searchable_text = (
+            "The highest elongation was achieved by the material."
+        )
+
+        allowed, _ = can_reconstruct_across_pages(
+            self.first,
+            self.second,
+        )
+
+        self.assertFalse(allowed)
+
+    def test_different_sections_are_not_merged(self):
+        self.second.section_id = "another_section"
+
+        allowed, _ = can_reconstruct_across_pages(
+            self.first,
+            self.second,
+        )
+
+        self.assertFalse(allowed)
+
+    def test_bbox_position_alone_does_not_reject_continuation(self):
+        self.second.bbox = (0.10, 0.55, 0.49, 0.75)
+
+        allowed, evidence = can_reconstruct_across_pages(
+            self.first,
+            self.second,
+        )
+
+        self.assertTrue(allowed)
+        self.assertIn("cross_page_transition", evidence)
+
+    def test_intervening_prose_is_rejected(self):
+        self.second.page_number = 3
+        self.second.source_page_index = 2
+
+        intervening_text = make_text(
+            "intervening_text",
+            "This is another paragraph on the intervening page.",
+            page=2,
+        )
+
+        allowed, _ = can_reconstruct_across_pages(
+            self.first,
+            self.second,
+            intervening_elements=[intervening_text],
+        )
+
+        self.assertFalse(allowed)
 
 if __name__ == "__main__":
     unittest.main()
