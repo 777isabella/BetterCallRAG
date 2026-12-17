@@ -190,14 +190,14 @@ def reconstruct_paragraphs(
         intervening_elements: list[str] = []
 
         next_index = index + 1
-
+        pending_intervening: list[str] = []
         # Look past permitted non-text elements, but do not cross
         # another text block or a section boundary.
         while next_index < len(elements):
             candidate = elements[next_index]
 
             if candidate.element_type in INTERVENING_TYPES:
-                intervening_elements.append(candidate.element_id)
+                pending_intervening.append(candidate.element_id)
                 next_index += 1
                 continue
 
@@ -211,6 +211,9 @@ def reconstruct_paragraphs(
 
             if not allowed:
                 break
+
+            intervening_elements.extend(pending_intervening)
+            pending_intervening = []
 
             source_elements.append(candidate)
             paragraph_text = (
