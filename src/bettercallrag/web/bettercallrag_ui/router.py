@@ -14,6 +14,28 @@ UPLOADS = Path(os.getenv('BCR_UI_UPLOAD_DIR', '/app/data/documents/bettercallrag
 ROOT = 'root'
 MAX_BYTES = int(os.getenv('BCR_UI_MAX_UPLOAD_BYTES', str(100 * 1024 * 1024)))
 ALLOWED = {'pdf', 'docx'}  # spec: PDF and DOCX only
+PARSED = Path(os.getenv('BCR_PARSED_DIR', '/app/data/bettercallrag_parsed'))
+
+# Document lifecycle: uploaded -> queued -> parsing -> parsed | failed
+# The stage text is what the UI shows under the status. It only describes what is
+# really happening; MinerU gives no percentage, so none is shown.
+STAGES = {
+    'uploaded': 'Waiting for the ingestion worker',
+    'queued': 'Waiting for MinerU to start',
+    'parsing': 'MinerU is parsing the document',
+    'parsed': 'Parsed by MinerU',
+    'failed': 'Failed',
+}
+BUSY = ('queued', 'parsing')
+
+# Columns added after UI V1. Existing databases get them through ALTER TABLE,
+# so documents you already uploaded are kept and start as 'uploaded'.
+NEW_DOCUMENT_COLUMNS = {
+    'status': "status TEXT NOT NULL DEFAULT 'uploaded'",
+    'error': 'error TEXT',
+    'status_updated_at': 'status_updated_at TEXT',
+    'parsed_path': 'parsed_path TEXT',
+}
 
 @contextmanager
 def db():
@@ -33,6 +55,11 @@ def db():
             storage_path TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             UNIQUE(folder_id,sha256));
         ''')
+        existing = {row['name'] for row in con.execute('PRAGMA table_info(documents)')}
+        for column, ddl in NEW_DOCUMENT_COLUMNS.items():
+            if column not in existing:
+                con.execute(f'ALTER TABLE documents ADD COLUMN {ddl}')
+        con.execute('CREATE INDEX IF NOT EXISTS documents_status ON documents(status)')
         yield con
         con.commit()
     finally:
@@ -104,9 +131,13 @@ def config():
 def catalog():
     with db() as con:
         folders = [dict(r) for r in con.execute('SELECT * FROM folders ORDER BY name COLLATE NOCASE')]
-        docs = [dict(r) for r in con.execute('SELECT id,folder_id,name,size,created_at FROM documents ORDER BY created_at DESC,id')]
+        docs = [dict(r) for r in con.execute(
+            'SELECT id,folder_id,name,size,created_at,status,error,status_updated_at '
+            'FROM documents ORDER BY created_at DESC,id')]
     for doc in docs:
-        doc.update(status='Uploaded', stage='Waiting for ingestion integration', chunks=None, active_chunks=[], errors=[])
+        error = doc.pop('error')
+        doc.update(stage=STAGES.get(doc['status'], doc['status']), chunks=None, active_chunks=[],
+                   errors=[error] if error else [])
     return {'folders': folders, 'documents': docs}
 
 # ---------- changing API (needs X-BCR-UI header) ----------
@@ -179,17 +210,33 @@ async def upload(request: Request, folder_id: str, filename: str):
         except sqlite3.IntegrityError:
             raise HTTPException(409, 'This file is already in this folder')
         saved = True
-        return {'id': did, 'status': 'Uploaded', 'stage': 'Waiting for ingestion integration'}
+        return {'id': did, 'status': 'uploaded', 'stage': STAGES['uploaded']}
     finally:
         if not saved:
             shutil.rmtree(directory, ignore_errors=True)
+
+@router.post('/api/ui/documents/{did}/retry', dependencies=UI_ONLY)
+def retry_document(did: str):
+    with db() as con:
+        row = con.execute('SELECT status FROM documents WHERE id=?', (did,)).fetchone()
+        if not row:
+            raise HTTPException(404, 'Document not found')
+        if row['status'] != 'failed':
+            raise HTTPException(409, 'Only failed documents can be retried')
+        con.execute("UPDATE documents SET status='uploaded', error=NULL, status_updated_at=NULL WHERE id=?", (did,))
+    return {'ok': True}
 
 @router.delete('/api/ui/documents/{did}', dependencies=UI_ONLY)
 def delete_document(did: str):
     if not re.fullmatch(r'[0-9a-f]{32}', did):
         raise HTTPException(404, 'Document not found')
     with db() as con:
-        if not con.execute('DELETE FROM documents WHERE id=?', (did,)).rowcount:
+        row = con.execute('SELECT status FROM documents WHERE id=?', (did,)).fetchone()
+        if not row:
             raise HTTPException(404, 'Document not found')
+        if row['status'] in BUSY:
+            raise HTTPException(409, 'This document is being parsed. Delete it after it finishes.')
+        con.execute('DELETE FROM documents WHERE id=?', (did,))
     shutil.rmtree(UPLOADS / did, ignore_errors=True)
+    shutil.rmtree(PARSED / did, ignore_errors=True)
     return {'ok': True}
