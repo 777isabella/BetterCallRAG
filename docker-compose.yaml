@@ -156,7 +156,6 @@ services:
 
   mineru:
     container_name: better-call-rag-mineru
-    image: bettercallrag-mineru
 
     build:
       context: ./mineru
