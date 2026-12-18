@@ -7,6 +7,7 @@ from fastapi import FastAPI
 
 from bettercallrag.ingestion.worker import start_worker, stop_worker
 from bettercallrag.web.bettercallrag_ui.router import router as ui_router
+from bettercallrag.web.graph_kg import router as graph_router
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
@@ -36,3 +37,4 @@ def health():
 
 # BetterCallRAG folder-based UI
 app.include_router(ui_router)
+app.include_router(graph_router)
