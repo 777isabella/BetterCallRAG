@@ -18,13 +18,6 @@ RUN python3 -m pip install --no-cache-dir \
     "mineru[torch]==4.3.0" \
     --break-system-packages
 
-# Download the Standard-tier GPU model bundle.
-RUN mineru-kit models download \
-    --tier standard \
-    --small-backend torch \
-    --vlm-engine vllm \
-    -s huggingface
-
 ENTRYPOINT ["mineru-kit"]
 
 CMD ["api-server", "--host", "0.0.0.0", "--port", "8000", "--tier", "standard"]

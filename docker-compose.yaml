@@ -153,6 +153,7 @@ services:
   # MinerU - Document parsing
   # ===========================================================================
 
+
   mineru:
     container_name: better-call-rag-mineru
     image: bettercallrag-mineru
@@ -173,7 +174,42 @@ services:
     volumes:
       - ./data/documents:/documents:ro
       - ./data/parsed:/parsed
-      - ./data/mineru/models/MinerU2.5-Pro-2605-1.2B-GGUF:/root/.mineru/models/MinerU2.5-Pro-2605-1.2B-GGUF:ro
+      - ./data/mineru/models:/root/.mineru/models
+
+    entrypoint: ["/bin/sh", "-c"]
+
+    command:
+      - |
+        set -eu
+
+        echo "Checking MinerU Standard-tier model resources..."
+
+        if ! mineru-kit models verify \
+          --tier standard \
+          --small-backend torch \
+          --vlm-engine llama-cpp; then
+
+          echo "MinerU models incomplete. Downloading required resources..."
+
+          mineru-kit models download \
+            --tier standard \
+            --small-backend torch \
+            --vlm-engine llama-cpp
+        fi
+
+        echo "Verifying MinerU models..."
+
+        mineru-kit models verify \
+          --tier standard \
+          --small-backend torch \
+          --vlm-engine llama-cpp
+
+        echo "Models ready. Starting MinerU API..."
+
+        exec mineru-kit api-server \
+          --host 0.0.0.0 \
+          --port 8000 \
+          --tier standard
 
     ipc: host
 
@@ -203,6 +239,7 @@ services:
       timeout: 10s
       retries: 5
       start_period: 180s
+
   
   
   # ===========================================================================
