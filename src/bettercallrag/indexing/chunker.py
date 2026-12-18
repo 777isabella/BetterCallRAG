@@ -214,6 +214,17 @@ def build_text_chunks(
         if not text:
             continue
 
+        # Exclude publisher PDF download notices from retrieval.
+        if (
+            source_type == "aside_text"
+            and re.search(
+                r"\bdownloaded\s+from\b.*\bby\b.*\buser\s+on\b",
+                text,
+                flags=re.IGNORECASE,
+            )
+        ):
+            continue
+
         token_count = count_tokens(text, tokenizer)
 
         # Meaningful paragraphs stay independent.
