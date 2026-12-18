@@ -329,6 +329,10 @@ def parse_mineru_json(
                 "source_block_type": block_type,
             }
 
+            # Preserve MinerU's explicit cross-page continuation signal.
+            if "continues_prev" in block:
+                element_metadata["continues_prev"] = block["continues_prev"]
+
             # ---------------------------------------------------------
             # Existing section blocks: document title and paragraph title
             # ---------------------------------------------------------

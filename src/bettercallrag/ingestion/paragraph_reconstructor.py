@@ -301,6 +301,71 @@ def can_reconstruct_across_pages(
 
     return True, evidence
     
+def can_reconstruct_mineru_continuation(
+    first: ElementRecord,
+    second: ElementRecord,
+    intervening_elements: list[ElementRecord] | None = None,
+) -> tuple[bool, list[str]]:
+    """Validate an explicit MinerU continuation across page boundaries."""
+
+    evidence: list[str] = []
+    intervening_elements = intervening_elements or []
+
+    # MinerU must explicitly identify the second block as a continuation.
+    if second.metadata.get("continues_prev") is not True:
+        return False, evidence
+
+    if first.element_type != ElementType.TEXT:
+        return False, evidence
+
+    if second.element_type != ElementType.TEXT:
+        return False, evidence
+
+    if first.document_id != second.document_id:
+        return False, evidence
+
+    if first.section_id is None or first.section_id != second.section_id:
+        return False, evidence
+
+    if first.page_number is None or second.page_number is None:
+        return False, evidence
+
+    if second.page_number <= first.page_number:
+        return False, evidence
+
+    if first.metadata.get("source_block_type") != "text":
+        return False, evidence
+
+    if second.metadata.get("source_block_type") != "text":
+        return False, evidence
+
+    if not first.searchable_text.strip() or not second.searchable_text.strip():
+        return False, evidence
+
+    # Only figures, tables, charts, and recognized page furniture
+    # may occur between the two text fragments.
+    for element in intervening_elements:
+        if element.element_type in INTERVENING_TYPES:
+            continue
+
+        source_type = element.metadata.get("source_block_type")
+
+        if (
+            element.element_type == ElementType.TEXT
+            and source_type in {"aside_text", "footer", "header"}
+        ):
+            continue
+
+        return False, evidence
+
+    evidence.append("mineru_continues_prev")
+    evidence.append("cross_page_transition")
+
+    if intervening_elements:
+        evidence.append("intervening_nonprose_only")
+
+    return True, evidence
+
 def is_page_boundary_pair(
     first: ElementRecord,
     second: ElementRecord,
@@ -394,27 +459,49 @@ def reconstruct_paragraphs(
         pending_intervening: list[str] = []
         # Look past permitted non-text elements, but do not cross
         # another text block or a section boundary.
+        pending_intervening_elements: list[ElementRecord] = []
+
         while next_index < len(elements):
             candidate = elements[next_index]
 
+            # Figures, tables, and charts may occur between fragments.
             if candidate.element_type in INTERVENING_TYPES:
                 pending_intervening.append(candidate.element_id)
+                pending_intervening_elements.append(candidate)
+                next_index += 1
+                continue
+
+            # Page furniture may also occur between cross-page fragments.
+            if (
+                candidate.element_type == ElementType.TEXT
+                and candidate.metadata.get("source_block_type")
+                in {"aside_text", "footer", "header"}
+            ):
+                pending_intervening.append(candidate.element_id)
+                pending_intervening_elements.append(candidate)
                 next_index += 1
                 continue
 
             if candidate.element_type != ElementType.TEXT:
                 break
 
-            allowed, evidence = can_reconstruct(
-                source_elements[-1],
-                candidate,
-            )
+            # Prefer explicit MinerU continuation metadata when present.
+            if candidate.metadata.get("continues_prev") is True:
+                allowed, evidence = can_reconstruct_mineru_continuation(
+                    source_elements[-1],
+                    candidate,
+                    pending_intervening_elements,
+                )
+            else:
+                allowed, evidence = can_reconstruct(
+                    source_elements[-1],
+                    candidate,
+                )
 
             if not allowed:
                 break
 
             intervening_elements.extend(pending_intervening)
-            pending_intervening = []
 
             source_elements.append(candidate)
             paragraph_text = (
@@ -425,6 +512,8 @@ def reconstruct_paragraphs(
 
             merge_evidence.extend(evidence)
             next_index += 1
+            pending_intervening = []
+            pending_intervening_elements = []
 
         source_ids = [
             element.element_id
@@ -454,9 +543,13 @@ def reconstruct_paragraphs(
                 page_numbers=page_numbers,
                 section_id=first.section_id,
                 reconstruction_method=(
-                    "column_continuation"
-                    if is_reconstructed
-                    else "original"
+                    "mineru_continuation"
+                    if "mineru_continues_prev" in merge_evidence
+                    else (
+                        "column_continuation"
+                        if is_reconstructed
+                        else "original"
+                    )
                 ),
                 metadata={
                     "source_element_count": len(source_elements),
