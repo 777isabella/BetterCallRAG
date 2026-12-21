@@ -330,7 +330,12 @@ def can_reconstruct_mineru_continuation(
     if first.page_number is None or second.page_number is None:
         return False, evidence
 
-    if second.page_number <= first.page_number:
+    # Explicit MinerU continuations may occur on the same page
+    # or across consecutive pages, but never on an earlier page.
+    if second.page_number < first.page_number:
+        return False, evidence
+
+    if second.page_number > first.page_number + 1:
         return False, evidence
 
     if first.metadata.get("source_block_type") != "text":
@@ -359,7 +364,10 @@ def can_reconstruct_mineru_continuation(
         return False, evidence
 
     evidence.append("mineru_continues_prev")
-    evidence.append("cross_page_transition")
+    if second.page_number == first.page_number:
+        evidence.append("same_page_transition")
+    else:
+        evidence.append("cross_page_transition")
 
     if intervening_elements:
         evidence.append("intervening_nonprose_only")
