@@ -1,15 +1,3 @@
-"""Background ingestion worker: takes uploaded documents and sends them to MinerU.
-
-It runs as one thread inside the web app and handles one document at a time:
-
-    uploaded -> queued -> parsing -> parsed
-                                  -> failed (with the error message)
-
-Every status it writes comes from something that really happened: "queued" when
-MinerU accepted the file but hasn't started, "parsing" when MinerU says it is
-running. MinerU reports no percentage, so the worker doesn't invent one.
-"""
-
 from __future__ import annotations
 
 import logging
@@ -20,14 +8,13 @@ from datetime import datetime, timezone
 import httpx
 
 from bettercallrag.ingestion.mineru_client import MinerUError, parse_file
-from bettercallrag.web.bettercallrag_ui.router import PARSED, UPLOADS, db
+from bettercallrag.web.bettercallrag_ui.router import GRAPH_BUILD, PARSED, UPLOADS, db
 
 log = logging.getLogger("bettercallrag.worker")
 
 IDLE_SECONDS = float(os.getenv("BCR_WORKER_IDLE_SECONDS", "2"))
-MINERU_DOWN_RETRY_SECONDS = float(os.getenv("BCR_WORKER_MINERU_RETRY_SECONDS", "15"))
+RETRY_SECONDS = float(os.getenv("BCR_WORKER_MINERU_RETRY_SECONDS", "15"))
 
-# MinerU's own file states -> our document statuses.
 MINERU_TO_STATUS = {"pending": "queued", "running": "parsing"}
 
 _stop = threading.Event()
@@ -35,7 +22,6 @@ _thread: threading.Thread | None = None
 
 
 def _now() -> str:
-    # Same format SQLite uses for created_at, so the UI can show both the same way.
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
@@ -47,37 +33,63 @@ def _set(did: str, status: str, error: str | None = None, parsed_path: str | Non
         )
 
 
-def recover_interrupted() -> None:
-    """If the app stopped mid-parse, those documents never finished. Start them again."""
+def _set_graph(did: str, status: str, error: str | None = None,
+               chunks: int | None = None, chunks_done: int | None = None) -> None:
     with db() as con:
-        count = con.execute(
+        con.execute(
+            "UPDATE documents SET status=?, error=?, chunks=?, chunks_done=?, status_updated_at=? WHERE id=?",
+            (status, error, chunks, chunks_done, _now(), did),
+        )
+
+
+def _progress(did: str, done: int, total: int) -> None:
+    with db() as con:
+        con.execute("UPDATE documents SET chunks=?, chunks_done=? WHERE id=?", (total, done, did))
+
+
+def recover_interrupted() -> None:
+    with db() as con:
+        parsing = con.execute(
             "UPDATE documents SET status='uploaded', error=NULL, status_updated_at=? "
             "WHERE status IN ('queued','parsing')",
             (_now(),),
         ).rowcount
-    if count:
-        log.warning("Re-queued %d document(s) that were interrupted by a restart", count)
+        graphing = con.execute(
+            "UPDATE documents SET status='parsed', error=NULL, chunks_done=NULL, status_updated_at=? "
+            "WHERE status='graphing'",
+            (_now(),),
+        ).rowcount
+    if parsing or graphing:
+        log.warning("Restarting %d parse(s) and %d graph build(s) interrupted by a restart", parsing, graphing)
 
 
-def claim_next() -> tuple[str, str] | None:
-    """Pick the oldest 'uploaded' document and mark it 'queued' so no one else takes it."""
+def claim_next() -> tuple[str, str, str] | None:
     with db() as con:
+        if GRAPH_BUILD:
+            row = con.execute(
+                "SELECT id, storage_path FROM documents WHERE status='parsed' "
+                "ORDER BY created_at, id LIMIT 1"
+            ).fetchone()
+            if row and con.execute(
+                "UPDATE documents SET status='graphing', error=NULL, chunks=NULL, chunks_done=NULL, "
+                "status_updated_at=? WHERE id=? AND status='parsed'",
+                (_now(), row["id"]),
+            ).rowcount:
+                return ("graph", row["id"], row["storage_path"])
         row = con.execute(
             "SELECT id, storage_path FROM documents WHERE status='uploaded' "
             "ORDER BY created_at, id LIMIT 1"
         ).fetchone()
-        if row is None:
-            return None
-        claimed = con.execute(
+        if row and con.execute(
             "UPDATE documents SET status='queued', error=NULL, status_updated_at=? "
             "WHERE id=? AND status='uploaded'",
             (_now(), row["id"]),
-        ).rowcount
-    return (row["id"], row["storage_path"]) if claimed else None
+        ).rowcount:
+            return ("parse", row["id"], row["storage_path"])
+    return None
 
 
-def process(did: str, storage_path: str) -> None:
-    """Parse one document and record the result."""
+def parse(did: str, storage_path: str) -> None:
     source = UPLOADS / storage_path
     if not source.is_file():
         _set(did, "failed", error="The uploaded file is missing from disk")
@@ -92,17 +104,15 @@ def process(did: str, storage_path: str) -> None:
     try:
         middle_json = parse_file(source, PARSED / did, on_state=on_state)
     except httpx.TransportError as exc:
-        # MinerU is down or unreachable. That's not the document's fault, so put it
-        # back in line and say why it's waiting, instead of marking it failed.
         log.warning("MinerU unreachable while parsing %s: %s", did, exc)
         _set(did, "uploaded", error=f"MinerU is not reachable ({exc}). Will retry automatically.")
-        _stop.wait(MINERU_DOWN_RETRY_SECONDS)
+        _stop.wait(RETRY_SECONDS)
         return
     except MinerUError as exc:
         log.warning("MinerU failed on %s: %s", did, exc)
         _set(did, "failed", error=str(exc)[:2000])
         return
-    except Exception as exc:  # anything unexpected: record it, keep the worker alive
+    except Exception as exc:
         log.exception("Unexpected error while parsing %s", did)
         _set(did, "failed", error=f"Unexpected error: {exc}"[:2000])
         return
@@ -111,8 +121,29 @@ def process(did: str, storage_path: str) -> None:
     log.info("Parsed %s", did)
 
 
+def build_graph(did: str) -> None:
+    from bettercallrag.graph.build import ServiceDown, build_document
+
+    log.info("Building knowledge graph for %s", did)
+    try:
+        result = build_document(did, on_progress=lambda done, total: _progress(did, done, total))
+    except ServiceDown as exc:
+        log.warning("Graph build for %s is waiting: %s", did, exc)
+        _set_graph(did, "parsed", error=f"{exc}. Will retry automatically.")
+        _stop.wait(RETRY_SECONDS)
+        return
+    except Exception as exc:
+        log.exception("Graph build failed for %s", did)
+        _set_graph(did, "failed", error=f"Knowledge graph: {exc}"[:2000])
+        return
+
+    note = f"{result['failed']} of {result['chunks']} chunks could not be read by the LLM" if result["failed"] else None
+    _set_graph(did, "ready", error=note, chunks=result["chunks"], chunks_done=result["chunks"])
+    log.info("Knowledge graph ready for %s: %s", did, result)
+
+
 def run() -> None:
-    log.info("Ingestion worker started")
+    log.info("Ingestion worker started (knowledge graph %s)", "on" if GRAPH_BUILD else "off")
     recover_interrupted()
     while not _stop.is_set():
         try:
@@ -123,7 +154,11 @@ def run() -> None:
         if job is None:
             _stop.wait(IDLE_SECONDS)
             continue
-        process(*job)
+        kind, did, storage_path = job
+        if kind == "graph":
+            build_graph(did)
+        else:
+            parse(did, storage_path)
     log.info("Ingestion worker stopped")
 
 
