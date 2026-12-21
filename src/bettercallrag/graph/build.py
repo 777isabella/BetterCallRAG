@@ -11,6 +11,7 @@ from bettercallrag.web.bettercallrag_ui.router import PARSED, db
 
 TOKENIZER = os.getenv('KG_TOKENIZER', 'mixedbread-ai/mxbai-embed-large-v1')
 SKIP_EXTRACTION = {'equation'}
+MIN_WORDS = 3
 
 
 class _Ids:
@@ -103,7 +104,7 @@ def main():
         item = {'id': c.chunk_id, 'pages': c.page_numbers, 'chunk_type': c.chunk_type.value,
                 'section': section_of(c), 'text': c.text,
                 'entities': [], 'relationships': [], 'keywords': []}
-        if c.chunk_type.value in SKIP_EXTRACTION:
+        if c.chunk_type.value in SKIP_EXTRACTION or len(c.text.split()) < MIN_WORDS:
             print(f'chunk {i}/{len(todo)}: {c.chunk_type.value}, kept without extraction')
         else:
             t0 = time.monotonic()
