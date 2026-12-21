@@ -118,7 +118,7 @@ def ui():
 
 @router.get('/ui/assets/{name}', include_in_schema=False)
 def asset(name: str):
-    if name not in {'style.css', 'app.js'}:
+    if name not in {'style.css', 'app.js', 'graph.js'}:
         raise HTTPException(404)
     return FileResponse(ASSETS / name, headers={'Cache-Control': 'no-cache'})
 
