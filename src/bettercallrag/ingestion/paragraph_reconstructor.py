@@ -2,6 +2,7 @@
 
 import hashlib
 import re
+from collections import defaultdict
 
 from bettercallrag.ingestion.models import (
     ElementRecord,
@@ -55,7 +56,79 @@ def make_paragraph_source(
             "source_block_type"
         ),
     )
+def normalize_page_furniture_text(text: str) -> str:
+    """Normalize text for repeated header/footer detection."""
+    return re.sub(r"\s+", " ", text).strip().casefold()
 
+def find_repeated_page_furniture(
+    elements: list[ElementRecord],
+    minimum_pages: int = 3,
+) -> set[str]:
+    """Find repeated text in narrow page-header/footer regions.
+
+    Repeated text must occur on at least minimum_pages distinct pages.
+    Explicit MinerU element classifications are also included.
+    """
+    occurrences: dict[str, set[int]] = defaultdict(set)
+
+    for element in elements:
+        if element.element_type != ElementType.TEXT:
+            continue
+
+        if element.page_number is None or element.bbox is None:
+            continue
+
+        x0, y0, x1, y1 = element.bbox
+
+        # Only consider narrow regions at the very top or bottom.
+        in_header_region = y0 <= 0.05 and y1 <= 0.08
+        in_footer_region = y0 >= 0.90 and y1 <= 0.98
+
+        if not (in_header_region or in_footer_region):
+            continue
+
+        normalized = normalize_page_furniture_text(
+            element.searchable_text
+        )
+
+        if normalized:
+            occurrences[normalized].add(element.page_number)
+
+    return {
+        text
+        for text, pages in occurrences.items()
+        if len(pages) >= minimum_pages
+    }
+
+def is_page_furniture(
+    element: ElementRecord,
+    repeated_page_furniture: set[str],
+) -> bool:
+    """Recognize explicit or repeatedly observed page furniture."""
+    if element.element_type != ElementType.TEXT:
+        return False
+
+    source_type = element.metadata.get("source_block_type")
+
+    if source_type in {"aside_text", "footer", "header"}:
+        return True
+
+    if element.bbox is None:
+        return False
+
+    _, y0, _, y1 = element.bbox
+
+    in_header_region = y0 <= 0.05 and y1 <= 0.08
+    in_footer_region = y0 >= 0.90 and y1 <= 0.98
+
+    if not (in_header_region or in_footer_region):
+        return False
+
+    normalized = normalize_page_furniture_text(
+        element.searchable_text
+    )
+
+    return normalized in repeated_page_furniture
 
 def has_incomplete_ending(text: str) -> bool:
     """Check whether a text fragment appears to end mid-sentence."""
@@ -305,12 +378,13 @@ def can_reconstruct_mineru_continuation(
     first: ElementRecord,
     second: ElementRecord,
     intervening_elements: list[ElementRecord] | None = None,
+    repeated_page_furniture: set[str] | None = None,
 ) -> tuple[bool, list[str]]:
     """Validate an explicit MinerU continuation across page boundaries."""
 
     evidence: list[str] = []
     intervening_elements = intervening_elements or []
-
+    repeated_page_furniture = repeated_page_furniture or set()
     # MinerU must explicitly identify the second block as a continuation.
     if second.metadata.get("continues_prev") is not True:
         return False, evidence
@@ -355,10 +429,7 @@ def can_reconstruct_mineru_continuation(
 
         source_type = element.metadata.get("source_block_type")
 
-        if (
-            element.element_type == ElementType.TEXT
-            and source_type in {"aside_text", "footer", "header"}
-        ):
+        if is_page_furniture(element, repeated_page_furniture):
             continue
 
         return False, evidence
@@ -440,21 +511,33 @@ def reconstruct_paragraphs(
 ) -> list[ReconstructedParagraph]:
     """Create paragraph representations without modifying source elements.
 
-    Initial implementation:
-    - Processes TEXT elements.
-    - Allows TABLE, FIGURE, and CHART elements between fragments.
-    - Reconstructs only same-page, left-to-right column continuations.
-    - Preserves original element provenance.
-    - Leaves uncertain cases separate.
+    Reconstruction behavior:
+    - Processes ordinary TEXT elements.
+    - Excludes recognized page furniture from reconstructed paragraphs.
+    - Allows TABLE, FIGURE, and CHART elements between text fragments.
+    - Supports same-page, left-to-right column continuations when
+    sufficient textual and geometric evidence is present.
+    - Supports explicit MinerU continuations when continues_prev=True
+    and all continuation validation checks pass.
+    - Preserves source-element provenance for reconstructed paragraphs.
+    - Leaves uncertain text fragments separate.
+    - Does not modify or delete original parser elements.
     """
     paragraphs: list[ReconstructedParagraph] = []
-
+    repeated_page_furniture = find_repeated_page_furniture(elements)
     index = 0
 
     while index < len(elements):
         first = elements[index]
 
+        # Skip non-text elements and recognized page furniture.
+        # These remain in the original parser output but are not
+        # treated as standalone reconstructed paragraphs.
         if first.element_type != ElementType.TEXT:
+            index += 1
+            continue
+
+        if is_page_furniture(first, repeated_page_furniture):
             index += 1
             continue
 
@@ -479,12 +562,8 @@ def reconstruct_paragraphs(
                 next_index += 1
                 continue
 
-            # Page furniture may also occur between cross-page fragments.
-            if (
-                candidate.element_type == ElementType.TEXT
-                and candidate.metadata.get("source_block_type")
-                in {"aside_text", "footer", "header"}
-            ):
+            # Skip explicit or repeatedly observed page furniture.
+            if is_page_furniture(candidate, repeated_page_furniture):
                 pending_intervening.append(candidate.element_id)
                 pending_intervening_elements.append(candidate)
                 next_index += 1
@@ -499,6 +578,7 @@ def reconstruct_paragraphs(
                     source_elements[-1],
                     candidate,
                     pending_intervening_elements,
+                    repeated_page_furniture,
                 )
             else:
                 allowed, evidence = can_reconstruct(
