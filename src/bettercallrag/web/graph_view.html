@@ -195,6 +195,7 @@ select,input[type=text],input[type=search]{background:var(--panel2);border:1px s
     <label class="row"><input type="checkbox" id="sCurved"> Curved edges</label>
     <label class="row"><input type="checkbox" id="sHideUnsel"> Hide edges not on selection</label>
     <label class="row"><input type="checkbox" id="sDeg" checked> Size nodes by degree</label>
+    <label class="row"><input type="checkbox" id="sChunks"> Show text chunks</label>
     <label class="row">Label density <input type="range" id="sDensity" min="1" max="10" value="4" style="flex:1"></label>
     <label class="row">Node size <input type="range" id="sSize" min="5" max="20" value="10" style="flex:1"></label>
     <h4 style="margin-top:8px">Interaction</h4>
@@ -228,14 +229,14 @@ const nodes = new Map(), edges = new Map(), adj = new Map();
 let meta = {labels: [], relationships: [], folders: []};
 let view = {x: 0, y: 0, k: 1};
 let W = 0, H = 0, DPR = 1;
-let hover = null, selected = null, dragNode = null, panning = null, moved = false;
+let hover = null, selected = null, dragNode = null, dragFrom = null, panning = null, moved = false;
 let pendingFit = false, alpha = 0, running = false, layoutKind = "forceatlas";
 let hiddenLabels = new Set();             // legend toggles (client-side)
 let selFolders = new Set(), draftFolders = null, needFit = false;   // multi-folder scope
 let filt = {labels: new Set(), rels: new Set()}; // empty = all
 let ctxView = {mode: "overview", id: null, skip: 0, total: 0, returned: 0};
 const S = {labels: true, edgeLabels: false, selEdgeLabels: true, arrows: true, curved: false,
-           hideUnsel: false, degSize: true, density: 4, size: 10, dblExpand: true, autoFit: true};
+           hideUnsel: false, degSize: true, density: 4, size: 10, dblExpand: true, autoFit: true, chunks: false};
 
 /* ------------------------------------------------------------ colors */
 const FIXED = {Folder: "#64748b", Document: "#9b6bdf", Chunk: "#a3a3a3", Keyword: "#d62728",
@@ -258,7 +259,8 @@ function toast(msg, err) {
 }
 function loading(on) { $("#loading").style.display = on ? "grid" : "none"; }
 function qs(o) { return Object.entries(o).filter(([, v]) => v !== "" && v != null).map(([k, v]) => k + "=" + encodeURIComponent(v)).join("&"); }
-function filterParams() { return {labels: [...filt.labels].join(","), rels: [...filt.rels].join(",")}; }
+function filterParams() { return {labels: [...filt.labels].join(","), rels: [...filt.rels].join(","), ...chunkParam()}; }
+function chunkParam() { return S.chunks ? {chunks: 1} : {}; }
 async function getJSON(path, params) {
   const r = await fetch(API + path + (params ? "?" + qs(params) : ""));
   if (!r.ok) { let d = ""; try { d = (await r.json()).detail; } catch (e) {} throw new Error(d || r.status + " " + r.statusText); }
@@ -604,7 +606,7 @@ cv.addEventListener("pointerdown", ev => {
   cv.setPointerCapture(ev.pointerId); closePops();
   const [sx, sy] = pos(ev), n = nodeAt(sx, sy); moved = false;
   pendingFit = false;
-  if (n) { dragNode = n; } else panning = {sx, sy, vx: view.x, vy: view.y};
+  if (n) { dragNode = n; dragFrom = [sx, sy]; } else panning = {sx, sy, vx: view.x, vy: view.y};
   cv.classList.add("drag");
 });
 cv.addEventListener("pointermove", ev => {
@@ -614,7 +616,8 @@ cv.addEventListener("pointermove", ev => {
     const [a, b] = [...touches.values()], d = Math.hypot(a[0] - b[0], a[1] - b[1]) || 1;
     zoomAt((pinch.k * d / pinch.d) / view.k, (a[0] + b[0]) / 2, (a[1] + b[1]) / 2); pendingFit = false; return;
   }
-  if (dragNode) { const [wx, wy] = toWorld(sx, sy); if (Math.hypot(wx - dragNode.x, wy - dragNode.y) * view.k > 2) moved = true;
+  if (dragNode) { const [wx, wy] = toWorld(sx, sy); if (Math.hypot(sx - dragFrom[0], sy - dragFrom[1]) > 5) moved = true;
+    if (!moved) return;
     dragNode.x = wx; dragNode.y = wy; if (moved) { dragNode.fixed = true; reheat(0.15); } return; }
   if (panning) { if (Math.hypot(sx - panning.sx, sy - panning.sy) > 3) moved = true; view.x = panning.vx + sx - panning.sx; view.y = panning.vy + sy - panning.sy; return; }
   const n = nodeAt(sx, sy); const id = n ? n.id : null;
@@ -663,7 +666,7 @@ async function select(id) {
   body.innerHTML = actionsHTML(n) + '<div class="empty">Loading…</div>';
   bindActions(n);
   let d;
-  try { d = await getJSON("/api/kg/node", {id}); } catch (e) { body.innerHTML = actionsHTML(n) + `<div class="empty">${esc(e.message)}</div>`; bindActions(n); return; }
+  try { d = await getJSON("/api/kg/node", {id, ...chunkParam()}); } catch (e) { body.innerHTML = actionsHTML(n) + `<div class="empty">${esc(e.message)}</div>`; bindActions(n); return; }
   if (selected !== id) return;
   const props = Object.entries(d.props || {}).sort(([a], [b]) => a.localeCompare(b));
   let html = actionsHTML(n);
@@ -694,7 +697,7 @@ async function select(id) {
     if (!nodes.has(rid)) {
       try { const g = await getJSON("/api/kg/neighbors", {id: rid, depth: 1, limit: 1, ...filterParams()});
         const c = g.nodes.find(x => x.id === rid); if (c) { addNode(c, nodes.get(id)); g.edges.forEach(addEdge); }
-        const e2 = await getJSON("/api/kg/neighbors", {id, depth: 1, limit: 5000});
+        const e2 = await getJSON("/api/kg/neighbors", {id, depth: 1, limit: 5000, ...chunkParam()});
         e2.edges.forEach(addEdge); reheat(0.3); renderLegend(); updateStatus();
       } catch (e) { toast(e.message, true); return; }
     }
@@ -747,7 +750,7 @@ $("#search").addEventListener("input", () => {
   clearTimeout(sTimer); const q = $("#search").value.trim();
   if (q.length < 2) { $("#sugg").style.display = "none"; return; }
   sTimer = setTimeout(async () => {
-    try { sItems = await getJSON("/api/kg/search", {q, limit: 15, labels: [...filt.labels].join(","), folders: [...selFolders].join(",")}); }
+    try { sItems = await getJSON("/api/kg/search", {q, limit: 15, labels: [...filt.labels].join(","), folders: [...selFolders].join(","), ...chunkParam()}); }
     catch (e) { sItems = []; }
     sIdx = -1; renderSugg();
   }, 220);
@@ -811,6 +814,14 @@ const bindS = (id, key, num) => $(id).addEventListener(num ? "input" : "change",
 bindS("#sLabels", "labels"); bindS("#sEdgeLabels", "edgeLabels"); bindS("#sSelEdgeLabels", "selEdgeLabels");
 bindS("#sArrows", "arrows"); bindS("#sCurved", "curved"); bindS("#sHideUnsel", "hideUnsel"); bindS("#sDeg", "degSize");
 bindS("#sDensity", "density", 1); bindS("#sSize", "size", 1); bindS("#sDblExpand", "dblExpand"); bindS("#sAutoFit", "autoFit");
+$("#sChunks").addEventListener("change", async e => {
+  S.chunks = e.target.checked;
+  try { localStorage.setItem("kgChunks", S.chunks ? "1" : "0"); } catch (err) {}
+  filt = {labels: new Set(), rels: new Set()}; $("#tFilter").style.color = "";
+  const c = ctxView.mode === "focus" ? nodes.get(ctxView.id) : null;
+  await refreshMeta(false);
+  if (c && (S.chunks || c.label !== "Chunk")) loadFocus(c.id, false); else loadOverview();
+});
 
 /* ------------------------------------------------------------ filters (dynamic from meta) */
 let draft = null;
@@ -851,7 +862,7 @@ function syncFolders() {
 async function refreshMeta(reload) {
   try {
     const before = (meta.folders || []).map(d => d.id).join("|");
-    meta = await getJSON("/api/kg/meta", {_: Date.now()});
+    meta = await getJSON("/api/kg/meta", {_: Date.now(), ...chunkParam()});
     syncFolders(); draft = null;
     const changed = before !== (meta.folders || []).map(d => d.id).join("|");
     if (reload || (changed && ctxView.mode !== "focus")) loadOverview();
@@ -873,17 +884,19 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden) refr
   let th = new URLSearchParams(location.search).get("theme");
   if (!th) { try { th = localStorage.getItem("kgTheme"); } catch (e) {} }
   root.dataset.theme = th || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+  try { S.chunks = localStorage.getItem("kgChunks") === "1"; } catch (e) {}
+  $("#sChunks").checked = S.chunks;
   if (W === 0) resize();
   if (window.innerWidth < 700) togglePanel();      // small screens: graph first, properties on demand
   requestAnimationFrame(frame);
-  getJSON("/api/kg/meta").then(m => {
+  getJSON("/api/kg/meta", chunkParam()).then(m => {
     meta = m;
     const p = new URLSearchParams(location.search);
     if (p.get("folders")) selFolders = new Set(p.get("folders").split(",").filter(Boolean));
     syncFolders();
     if (p.get("focus")) return loadFocus(p.get("focus"), false);
     if (p.get("entity")) return focusKey(p.get("entity"));
-    if (p.get("q")) return getJSON("/api/kg/search", {q: p.get("q"), limit: 1}).then(r => r[0] ? loadFocus(r[0].id, false) : loadOverview());
+    if (p.get("q")) return getJSON("/api/kg/search", {q: p.get("q"), limit: 1, ...chunkParam()}).then(r => r[0] ? loadFocus(r[0].id, false) : loadOverview());
     return loadOverview();
   }).catch(e => { toast("Graph API unavailable: " + e.message, true); $("#stTxt").textContent = "Graph API unavailable"; });
 })();

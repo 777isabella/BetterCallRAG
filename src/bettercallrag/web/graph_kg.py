@@ -1,5 +1,5 @@
 """
-Knowledge-graph API for BetterCallRAG (ported from ResearchRAG's graph viewer).
+Knowledge-graph API.
 
 Endpoints (all GET, JSON):
   /api/kg/meta                       node labels, relationship types, folders (with counts)
@@ -11,6 +11,9 @@ Endpoints (all GET, JSON):
 
 Every graph node except Folder carries a folder_id property, so a folder's
 graph is simply "all nodes whose folder_id is one of the selected folders".
+
+Chunk nodes are left out unless chunks=1. Documents then link straight to the
+entities and keywords found in their chunks.
 """
 import functools
 import os
@@ -107,8 +110,46 @@ def _rok(v):
     return REL_OK.format(v=v)
 
 
-def _deg(v):
-    return f"size([({v})-[_r]-(_m) WHERE {_rok('_r')} AND {_lok('_m')} | 1])"
+def _deg(v, chunks=True):
+    if chunks:
+        return f"size([({v})-[_r]-(_m) WHERE {_rok('_r')} AND {_lok('_m')} | 1])"
+    ok = f"NOT _m:Chunk AND {_rok('_r')} AND {_lok('_m')} RETURN DISTINCT _m"
+    return (f"(COUNT {{ MATCH ({v})-[_r]-(_m) WHERE {ok} }}"
+            f" + COUNT {{ MATCH ({v})-[:HAS_CHUNK]->(:Chunk)-[_r]->(_m) WHERE {ok} }}"
+            f" + COUNT {{ MATCH (_m:Document)-[:HAS_CHUNK]->(:Chunk)-[_r]->({v}) WHERE {ok} }})")
+
+
+def _show(v, chunks):
+    return "true" if chunks else f"NOT {v}:Chunk"
+
+
+def _next_ids(ids, rels, labels):
+    ok = f"NOT m:Chunk AND {_rok('r')} AND {_lok('m')} RETURN {_idf('m')} AS id"
+    rows = _run(
+        f"""MATCH (c)-[r]-(m) WHERE {_idf('c')} IN $ids AND {ok}
+            UNION
+            MATCH (c:Document)-[:HAS_CHUNK]->(:Chunk)-[r]->(m) WHERE {_idf('c')} IN $ids AND {ok}
+            UNION
+            MATCH (m:Document)-[:HAS_CHUNK]->(:Chunk)-[r]->(c) WHERE {_idf('c')} IN $ids AND {ok}""",
+        ids=ids, rels=rels, labels=labels)
+    return [r["id"] for r in rows]
+
+
+def _neighbors_without_chunks(id, depth, skip, limit, rels, labels):
+    seen, edge = {id}, [id]
+    for _ in range(depth):
+        edge = [x for x in _next_ids(edge, rels, labels) if x not in seen]
+        if not edge:
+            break
+        seen.update(edge)
+    seen.discard(id)
+    rows = _run(
+        f"""MATCH (n) WHERE {_idf('n')} IN $ids
+            WITH n, {_deg('n', False)} AS degree ORDER BY degree DESC, {_idf('n')}
+            SKIP $skip LIMIT $limit
+            RETURN {_node_ret('n', False)}""",
+        ids=list(seen), skip=skip, limit=limit, rels=rels, labels=labels)
+    return rows, len(seen)
 
 
 def _plain(v):
@@ -141,7 +182,7 @@ def _caption(props, labels):
 
 
 def _display_label(props, labels):
-    """Entities are coloured and grouped by their type (Person, Method, ...), like LightRAG."""
+    """Entities are coloured and grouped by their type (Person, Method, ...)."""
     if "Entity" in labels and props.get("type"):
         return str(props["type"]).strip().title()
     return labels[0] if labels else "Node"
@@ -156,11 +197,11 @@ def _node(row, full=False):
             "props": props}
 
 
-def _node_ret(v="n"):
-    return f"{_idf(v)} AS id, labels({v}) AS labels, properties({v}) AS props, {_deg(v)} AS degree"
+def _node_ret(v="n", chunks=True):
+    return f"{_idf(v)} AS id, labels({v}) AS labels, properties({v}) AS props, {_deg(v, chunks)} AS degree"
 
 
-def _edges_among(ids, rels, labels):
+def _edges_among(ids, rels, labels, chunks=True):
     if not ids:
         return []
     rows = _run(
@@ -169,18 +210,25 @@ def _edges_among(ids, rels, labels):
             RETURN {_idf('r')} AS id, {_idf('a')} AS source, {_idf('b')} AS target,
                    type(r) AS type, properties(r) AS props""",
         ids=list(ids), rels=rels, labels=labels)
+    if not chunks:
+        rows += _run(
+            f"""MATCH (a:Document)-[:HAS_CHUNK]->(:Chunk)-[r]->(b)
+                WHERE {_idf('a')} IN $ids AND {_idf('b')} IN $ids AND {_rok('r')}
+                WITH {_idf('a')} AS source, {_idf('b')} AS target, type(r) AS type, count(*) AS n
+                RETURN source + '|' + type + '|' + target AS id, source, target, type,
+                       {{chunks: n}} AS props""", ids=list(ids), rels=rels)
     for r in rows:
         r["props"] = {k: _short(v) for k, v in (r["props"] or {}).items()}
     return rows
 
 
-def _graph(node_rows, rels, labels, **extra):
+def _graph(node_rows, rels, labels, chunks=True, **extra):
     nodes = {}
     for r in node_rows:
         if r and r.get("id") and r["id"] not in nodes:
             nodes[r["id"]] = _node(r)
     return {"nodes": list(nodes.values()),
-            "edges": _edges_among(nodes.keys(), rels, labels), **extra}
+            "edges": _edges_among(nodes.keys(), rels, labels, chunks), **extra}
 
 
 def _safe(fn):
@@ -204,7 +252,7 @@ def graph_view():
 
 @router.get("/api/kg/meta")
 @_safe
-def kg_meta():
+def kg_meta(chunks: bool = False):
     labels = _run("MATCH (n) UNWIND labels(n) AS l RETURN l AS name, count(*) AS count "
                   "ORDER BY count DESC")
     rels = _run("MATCH ()-[r]->() RETURN type(r) AS name, count(*) AS count "
@@ -215,6 +263,10 @@ def kg_meta():
     for f in folders:
         f["documents"] = sum(counts.get(fid, 0) for fid in _with_children([f["id"]]))
     total = _run("MATCH (n) RETURN count(n) AS c")[0]["c"]
+    if not chunks:
+        total -= sum(x["count"] for x in labels if x["name"] == "Chunk")
+        labels = [x for x in labels if x["name"] != "Chunk"]
+        rels = [x for x in rels if x["name"] != "HAS_CHUNK"]
     return {"labels": labels, "relationships": rels, "folders": folders,
             "total_nodes": total}
 
@@ -222,36 +274,40 @@ def kg_meta():
 @router.get("/api/kg/overview")
 @_safe
 def kg_overview(limit: int = Query(300, ge=10, le=5000), labels: str = "",
-                rels: str = "", folders: str = ""):
+                rels: str = "", folders: str = "", chunks: bool = False):
     L, R = _csv(labels), _csv(rels)
     F = _with_children(_csv(folders))    # selected folders plus their subfolders
     if F:
         rows = _run(
-            f"""MATCH (n) WHERE {IN_FOLDERS} AND {_lok('n')}
-                WITH n, {_deg('n')} AS degree ORDER BY degree DESC LIMIT $limit
-                RETURN {_node_ret()}""", folders=F, limit=limit, labels=L, rels=R)
-        total = _run(f"MATCH (n) WHERE {IN_FOLDERS} AND {_lok('n')} RETURN count(n) AS c",
+            f"""MATCH (n) WHERE {IN_FOLDERS} AND {_lok('n')} AND {_show('n', chunks)}
+                WITH n, {_deg('n', chunks)} AS degree ORDER BY degree DESC LIMIT $limit
+                RETURN {_node_ret('n', chunks)}""", folders=F, limit=limit, labels=L, rels=R)
+        total = _run(f"MATCH (n) WHERE {IN_FOLDERS} AND {_lok('n')} AND {_show('n', chunks)} RETURN count(n) AS c",
                      folders=F, labels=L)[0]["c"]
-        return _graph(rows, R, L, total=total, mode="folder", folders=folders)
+        return _graph(rows, R, L, chunks, total=total, mode="folder", folders=folders)
 
     rows = _run(
-        f"""MATCH (n) WHERE {_lok('n')}
-            WITH n, {_deg('n')} AS degree ORDER BY degree DESC LIMIT $limit
-            RETURN {_node_ret()}""", limit=limit, labels=L, rels=R)
-    total = _run(f"MATCH (n) WHERE {_lok('n')} RETURN count(n) AS c", labels=L)[0]["c"]
-    return _graph(rows, R, L, total=total, mode="overview")
+        f"""MATCH (n) WHERE {_lok('n')} AND {_show('n', chunks)}
+            WITH n, {_deg('n', chunks)} AS degree ORDER BY degree DESC LIMIT $limit
+            RETURN {_node_ret('n', chunks)}""", limit=limit, labels=L, rels=R)
+    total = _run(f"MATCH (n) WHERE {_lok('n')} AND {_show('n', chunks)} RETURN count(n) AS c", labels=L)[0]["c"]
+    return _graph(rows, R, L, chunks, total=total, mode="overview")
 
 
 @router.get("/api/kg/neighbors")
 @_safe
 def kg_neighbors(id: str, depth: int = Query(1, ge=1, le=3),
                  limit: int = Query(500, ge=1, le=5000), skip: int = Query(0, ge=0),
-                 labels: str = "", rels: str = ""):
+                 labels: str = "", rels: str = "", chunks: bool = False):
     L, R = _csv(labels), _csv(rels)
-    center = _run(f"MATCH (n) WHERE {_idf('n')} = $id RETURN {_node_ret()}",
+    center = _run(f"MATCH (n) WHERE {_idf('n')} = $id RETURN {_node_ret('n', chunks)}",
                   id=id, labels=L, rels=R)
     if not center:
         raise HTTPException(404, "node not found")
+    if not chunks:
+        rows, total = _neighbors_without_chunks(id, depth, skip, limit, R, L)
+        return _graph(center + rows, R, L, chunks, center=id, total=total, skip=skip,
+                      returned=len(rows), has_more=total > skip + len(rows))
     rows = _run(
         f"""MATCH (c) WHERE {_idf('c')} = $id
             MATCH p = (c)-[*1..{int(depth)}]-(n)
@@ -271,18 +327,18 @@ def kg_neighbors(id: str, depth: int = Query(1, ge=1, le=3),
 @router.get("/api/kg/search")
 @_safe
 def kg_search(q: str, limit: int = Query(20, ge=1, le=100), labels: str = "",
-              folders: str = ""):
+              folders: str = "", chunks: bool = False):
     L = _csv(labels)
     F = _with_children(_csv(folders))
-    scope = f"(size($folders) = 0 OR {IN_FOLDERS})"
+    scope = f"(size($folders) = 0 OR {IN_FOLDERS}) AND {_show('n', chunks)}"
     q = q.strip()
     if not q:
         return []
     rows = _run(
         f"""MATCH (n) WHERE {_lok('n')} AND {scope} AND any(k IN $keys
                 WHERE toLower(toString(n[k])) CONTAINS toLower($q))
-            WITH n, {_deg('n')} AS degree ORDER BY degree DESC LIMIT $limit
-            RETURN {_node_ret()}""",
+            WITH n, {_deg('n', chunks)} AS degree ORDER BY degree DESC LIMIT $limit
+            RETURN {_node_ret('n', chunks)}""",
         q=q, keys=CAPTION_KEYS, limit=limit, labels=L, rels=[], folders=F)
     out = [_node(r) for r in rows]
     if len(out) < 5:                     # typo-tolerant fallback
@@ -299,7 +355,7 @@ def kg_search(q: str, limit: int = Query(20, ge=1, le=100), labels: str = "",
                    process.extract(q, names, scorer=fuzz.WRatio, limit=limit)
                    if s >= 70 and cand[i]["id"] not in seen]
             if ids:
-                more = _run(f"MATCH (n) WHERE {_idf('n')} IN $ids RETURN {_node_ret()}",
+                more = _run(f"MATCH (n) WHERE {_idf('n')} IN $ids RETURN {_node_ret('n', chunks)}",
                             ids=ids, labels=[], rels=[])
                 order = {i: k for k, i in enumerate(ids)}
                 out += sorted((_node(r) for r in more), key=lambda x: order[x["id"]])
@@ -323,8 +379,8 @@ def kg_resolve(key: str):
 
 @router.get("/api/kg/node")
 @_safe
-def kg_node(id: str):
-    rows = _run(f"MATCH (n) WHERE {_idf('n')} = $id RETURN {_node_ret()}",
+def kg_node(id: str, chunks: bool = False):
+    rows = _run(f"MATCH (n) WHERE {_idf('n')} = $id RETURN {_node_ret('n', chunks)}",
                 id=id, labels=[], rels=[])
     if not rows:
         raise HTTPException(404, "node not found")
@@ -335,6 +391,17 @@ def kg_node(id: str):
                    CASE WHEN startNode(r) = n THEN 'out' ELSE 'in' END AS dir,
                    {_idf('m')} AS id, labels(m) AS labels, properties(m) AS props
             LIMIT 500""", id=id)
+    if not chunks:
+        rels = [r for r in rels if "Chunk" not in (r["labels"] or [])]
+        rels += _run(
+            f"""MATCH (n:Document)-[:HAS_CHUNK]->(:Chunk)-[r]->(m) WHERE {_idf('n')} = $id
+                RETURN DISTINCT type(r) AS type, 'out' AS dir, {_idf('m')} AS id,
+                       labels(m) AS labels, properties(m) AS props
+                LIMIT 1000
+                UNION ALL
+                MATCH (m:Document)-[:HAS_CHUNK]->(:Chunk)-[r]->(n) WHERE {_idf('n')} = $id
+                RETURN DISTINCT type(r) AS type, 'in' AS dir, {_idf('m')} AS id,
+                       labels(m) AS labels, properties(m) AS props""", id=id)
     node["relations"] = sorted((
         {"type": r["type"], "dir": r["dir"], "id": r["id"],
          "label": _display_label(r["props"] or {}, r["labels"] or []),
