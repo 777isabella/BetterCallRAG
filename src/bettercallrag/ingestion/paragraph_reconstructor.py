@@ -22,7 +22,7 @@ INTERVENING_TYPES = {
 
 # Endings that strongly suggest the sentence is incomplete.
 INCOMPLETE_ENDINGS = {
-    "a", "an", "and", "are", "as", "at", "be", "by",
+    "a", "an", "and", "are", "as", "at", "be", "because", "by",
     "for", "from", "has", "have", "in", "into", "is",
     "it", "of", "on", "or", "not", "that", "the", "their",
     "to", "was", "were", "which", "will", "with",

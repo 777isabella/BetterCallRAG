@@ -3,14 +3,27 @@
 import hashlib
 import re
 from typing import Any
+from dataclasses import dataclass
 
 from bettercallrag.ingestion.models import (
     DocumentRecord,
     ElementRecord,
     ElementType,
+    ReconstructedParagraph,
 )
 from bettercallrag.indexing.chunks import ChunkType, RetrievalChunk
+from bettercallrag.ingestion.paragraph_reconstructor import (
+    reconstruct_paragraphs,
+)
 
+@dataclass
+class _TextUnit:
+    """A logical paragraph backed by one or more original elements."""
+
+    elements: list[ElementRecord]
+    text: str
+    reconstruction_method: str = "original"
+    reconstruction_metadata: dict[str, Any] | None = None
 
 def count_tokens(text: str, tokenizer: Any) -> int:
     """Count tokens, including special tokens used by the embedding model."""
@@ -38,6 +51,137 @@ def ordered_unique(values: list[int]) -> list[int]:
     """Remove duplicates while preserving order."""
     return list(dict.fromkeys(values))
 
+def _is_excluded_text(element: ElementRecord) -> bool:
+    """Identify text elements excluded by the existing retrieval policy."""
+    source_type = element.metadata.get("source_block_type")
+
+    if source_type in {"header", "footer", "page_footnote"}:
+        return True
+
+    if element.metadata.get("front_matter_role") == "author_affiliation":
+        return True
+
+    text = element.searchable_text.strip()
+
+    if (
+        source_type == "aside_text"
+        and re.search(
+            r"\bdownloaded\s+from\b.*\bby\b.*\buser\s+on\b",
+            text,
+            flags=re.IGNORECASE,
+        )
+    ):
+        return True
+
+    return not text
+
+
+def _paragraph_metadata(
+    paragraph: ReconstructedParagraph,
+) -> dict[str, Any]:
+    """Extract reconstruction evidence for retrieval chunk metadata."""
+    return {
+        "paragraph_id": paragraph.paragraph_id,
+        "reconstruction_method": paragraph.reconstruction_method,
+        "merge_evidence": paragraph.metadata.get(
+            "merge_evidence", []
+        ),
+        "intervening_element_ids": paragraph.metadata.get(
+            "intervening_element_ids", []
+        ),
+        "source_element_ids": [
+            source.element_id
+            for source in paragraph.source_elements
+        ],
+    }
+
+
+def _build_ordered_text_stream(
+    elements: list[ElementRecord],
+) -> list[_TextUnit | ElementRecord]:
+    """Reconstruct logical paragraphs while retaining original element order.
+
+    Reconstructed text is emitted at its first source element. Intervening
+    tables, figures, and charts remain in the original stream as independent
+    elements. Later source fragments consumed by reconstruction are skipped.
+    """
+    paragraphs = reconstruct_paragraphs(elements)
+
+    elements_by_id = {
+        element.element_id: element
+        for element in elements
+    }
+
+    paragraphs_by_first_id: dict[str, ReconstructedParagraph] = {}
+    consumed_source_ids: set[str] = set()
+
+    for paragraph in paragraphs:
+        if not paragraph.source_elements:
+            continue
+
+        source_ids = [
+            source.element_id
+            for source in paragraph.source_elements
+        ]
+
+        first_id = source_ids[0]
+
+        paragraphs_by_first_id[first_id] = paragraph
+        consumed_source_ids.update(source_ids[1:])
+
+    stream: list[_TextUnit | ElementRecord] = []
+
+    for element in elements:
+        if element.element_type != ElementType.TEXT:
+            stream.append(element)
+            continue
+
+        # This original text element was already incorporated into an
+        # earlier reconstructed paragraph.
+        if element.element_id in consumed_source_ids:
+            continue
+
+        paragraph = paragraphs_by_first_id.get(element.element_id)
+
+        if paragraph is None:
+            # The reconstructor may intentionally omit certain text blocks,
+            # such as aside text. Preserve them here so the existing
+            # retrieval filtering policy remains responsible for exclusion.
+            stream.append(_TextUnit(
+                elements=[element],
+                text=element.searchable_text.strip(),
+            ))
+            continue
+
+        source_elements = [
+            elements_by_id[source.element_id]
+            for source in paragraph.source_elements
+            if source.element_id in elements_by_id
+        ]
+
+        # If a reconstructed paragraph contains an element excluded by the
+        # existing retrieval policy, do not silently merge it with other
+        # elements. Restore the eligible elements individually instead.
+        if (
+            len(source_elements) != len(paragraph.source_elements)
+            or any(_is_excluded_text(source) for source in source_elements)
+        ):
+            for source in source_elements:
+                if not _is_excluded_text(source):
+                    stream.append(_TextUnit(
+                        elements=[source],
+                        text=source.searchable_text.strip(),
+                    ))
+            continue
+
+        stream.append(_TextUnit(
+            elements=source_elements,
+            text=paragraph.text,
+            reconstruction_method=paragraph.reconstruction_method,
+            reconstruction_metadata=_paragraph_metadata(paragraph),
+        ))
+
+    return stream
 
 def section_context(
     element: ElementRecord,
@@ -153,17 +297,62 @@ def split_oversized_text(
 
 def build_text_chunks(
     document: DocumentRecord,
-    elements: list[ElementRecord],
+    elements: list[_TextUnit],
     tokenizer: Any,
     sections: dict[str, ElementRecord],
     target_tokens: int,
     max_tokens: int,
     min_combine_tokens: int,
 ) -> list[RetrievalChunk]:
-    """Combine short neighboring paragraphs without crossing sections."""
+    """Combine short logical paragraphs without crossing sections."""
     chunks: list[RetrievalChunk] = []
-    pending: list[ElementRecord] = []
+    pending: list[_TextUnit] = []
     pending_text: list[str] = []
+
+    def flatten_elements(units: list[_TextUnit]) -> list[ElementRecord]:
+        """Recover original source elements without duplicate IDs."""
+        flattened: list[ElementRecord] = []
+        seen: set[str] = set()
+
+        for unit in units:
+            for element in unit.elements:
+                if element.element_id not in seen:
+                    flattened.append(element)
+                    seen.add(element.element_id)
+
+        return flattened
+
+    def reconstruction_metadata(
+        units: list[_TextUnit],
+    ) -> dict[str, Any]:
+        """Collect paragraph-level reconstruction information."""
+        reconstructed = [
+            unit.reconstruction_metadata
+            for unit in units
+            if unit.reconstruction_metadata is not None
+        ]
+
+        metadata: dict[str, Any] = {}
+
+        if reconstructed:
+            metadata["paragraphs"] = reconstructed
+
+        if len(units) == 1 and units[0].reconstruction_metadata is not None:
+            metadata.update({
+                "reconstruction_method": (
+                    units[0].reconstruction_method
+                ),
+                "merge_evidence": (
+                    units[0].reconstruction_metadata["merge_evidence"]
+                ),
+                "intervening_element_ids": (
+                    units[0].reconstruction_metadata[
+                        "intervening_element_ids"
+                    ]
+                ),
+            })
+
+        return metadata
 
     def flush_pending() -> None:
         nonlocal pending, pending_text
@@ -171,58 +360,48 @@ def build_text_chunks(
         if not pending:
             return
 
+        source_elements = flatten_elements(pending)
         text = "\n\n".join(pending_text)
+
+        metadata = {
+            "chunking_method": (
+                "combined_paragraphs"
+                if len(pending) > 1
+                else "single_paragraph"
+            ),
+            "paragraph_count": len(pending),
+            "source_block_types": [
+                element.metadata.get("source_block_type")
+                for element in source_elements
+            ],
+        }
+
+        metadata.update(reconstruction_metadata(pending))
 
         chunks.append(make_chunk(
             document,
-            pending,
+            source_elements,
             ChunkType.TEXT,
             text,
             sections,
-            metadata={
-                "chunking_method": (
-                    "combined_paragraphs"
-                    if len(pending) > 1
-                    else "single_paragraph"
-                ),
-                "paragraph_count": len(pending),
-                "source_block_types": [
-                    item.metadata.get("source_block_type")
-                    for item in pending
-                ],
-            },
+            metadata=metadata,
         ))
 
         pending = []
         pending_text = []
 
-    for element in elements:
-        if element.element_type != ElementType.TEXT:
-            flush_pending()
+    for unit in elements:
+        if not unit.elements:
             continue
 
-        # Exclude non-content text blocks.
-        source_type = element.metadata.get("source_block_type")
+        source_elements = unit.elements
 
-        if source_type in {"header", "footer", "page_footnote"}:
+        if any(_is_excluded_text(element) for element in source_elements):
             continue
 
-        if element.metadata.get("front_matter_role") == "author_affiliation":
-            continue
+        text = unit.text.strip()
 
-        text = element.searchable_text.strip()
         if not text:
-            continue
-
-        # Exclude publisher PDF download notices from retrieval.
-        if (
-            source_type == "aside_text"
-            and re.search(
-                r"\bdownloaded\s+from\b.*\bby\b.*\buser\s+on\b",
-                text,
-                flags=re.IGNORECASE,
-            )
-        ):
             continue
 
         token_count = count_tokens(text, tokenizer)
@@ -238,23 +417,35 @@ def build_text_chunks(
             )
 
             for index, (piece, method) in enumerate(pieces):
+                metadata = {
+                    "chunking_method": method,
+                    "paragraph_count": 1,
+                    "source_block_types": [
+                        element.metadata.get("source_block_type")
+                        for element in source_elements
+                    ],
+                }
+
+                metadata.update(reconstruction_metadata([unit]))
+
                 chunks.append(make_chunk(
                     document,
-                    [element],
+                    source_elements,
                     ChunkType.TEXT,
                     piece,
                     sections,
                     segment=f"text-{index}",
-                    metadata={
-                        "chunking_method": method,
-                        "paragraph_count": 1,
-                        "source_block_types": [source_type],
-                    },
+                    metadata=metadata,
                 ))
+
             continue
 
         # Only combine paragraphs with matching section context.
-        if pending and pending[0].section_id != element.section_id:
+        if (
+            pending
+            and pending[0].elements[0].section_id
+            != source_elements[0].section_id
+        ):
             flush_pending()
 
         candidate = "\n\n".join(pending_text + [text])
@@ -265,10 +456,13 @@ def build_text_chunks(
         ):
             flush_pending()
 
-        pending.append(element)
+        pending.append(unit)
         pending_text.append(text)
 
-        if count_tokens("\n\n".join(pending_text), tokenizer) >= target_tokens:
+        if (
+            count_tokens("\n\n".join(pending_text), tokenizer)
+            >= target_tokens
+        ):
             flush_pending()
 
     flush_pending()
@@ -390,29 +584,34 @@ def build_retrieval_chunks(
     }
 
     chunks: list[RetrievalChunk] = []
-    text_elements: list[ElementRecord] = []
+    text_units: list[_TextUnit] = []
 
     def flush_text() -> None:
-        nonlocal text_elements
+        nonlocal text_units
 
-        if text_elements:
+        if text_units:
             chunks.extend(build_text_chunks(
                 document,
-                text_elements,
+                text_units,
                 tokenizer,
                 sections,
                 target_tokens,
                 max_tokens,
                 min_combine_tokens,
             ))
-            text_elements = []
+            text_units = []
 
-    for element in elements:
-        kind = element.element_type
+    # Reconstruct logical paragraphs before retrieval chunking.
+    ordered_stream = _build_ordered_text_stream(elements)
 
-        if kind == ElementType.TEXT:
-            text_elements.append(element)
+    for item in ordered_stream:
+
+        if isinstance(item, _TextUnit):
+            text_units.append(item)
             continue
+
+        element = item
+        kind = element.element_type
 
         flush_text()
 
