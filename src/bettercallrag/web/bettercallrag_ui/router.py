@@ -24,9 +24,12 @@ STAGES = {
     'queued': 'Waiting for MinerU to start',
     'parsing': 'MinerU is parsing the document',
     'parsed': 'Parsed by MinerU',
+    'graphing': 'Building the knowledge graph',
+    'ready': 'Parsed and added to the knowledge graph',
     'failed': 'Failed',
 }
-BUSY = ('queued', 'parsing')
+BUSY = ('queued', 'parsing', 'graphing')
+GRAPH_BUILD = os.getenv('BCR_GRAPH_BUILD', '1') == '1'
 
 # Columns added after UI V1. Existing databases get them through ALTER TABLE,
 # so documents you already uploaded are kept and start as 'uploaded'.
@@ -35,6 +38,8 @@ NEW_DOCUMENT_COLUMNS = {
     'error': 'error TEXT',
     'status_updated_at': 'status_updated_at TEXT',
     'parsed_path': 'parsed_path TEXT',
+    'chunks': 'chunks INTEGER',
+    'chunks_done': 'chunks_done INTEGER',
 }
 
 @contextmanager
@@ -132,12 +137,16 @@ def catalog():
     with db() as con:
         folders = [dict(r) for r in con.execute('SELECT * FROM folders ORDER BY name COLLATE NOCASE')]
         docs = [dict(r) for r in con.execute(
-            'SELECT id,folder_id,name,size,created_at,status,error,status_updated_at '
+            'SELECT id,folder_id,name,size,created_at,status,error,status_updated_at,chunks,chunks_done '
             'FROM documents ORDER BY created_at DESC,id')]
     for doc in docs:
         error = doc.pop('error')
-        doc.update(stage=STAGES.get(doc['status'], doc['status']), chunks=None, active_chunks=[],
-                   errors=[error] if error else [])
+        stage = STAGES.get(doc['status'], doc['status'])
+        if doc['status'] == 'parsed' and GRAPH_BUILD:
+            stage = 'Parsed by MinerU, waiting for the knowledge graph builder'
+        if doc['status'] == 'graphing' and doc['chunks']:
+            stage = f"Building the knowledge graph: chunk {min((doc['chunks_done'] or 0) + 1, doc['chunks'])} of {doc['chunks']}"
+        doc.update(stage=stage, active_chunks=[], errors=[error] if error else [])
     return {'folders': folders, 'documents': docs}
 
 # ---------- changing API (needs X-BCR-UI header) ----------
@@ -218,12 +227,13 @@ async def upload(request: Request, folder_id: str, filename: str):
 @router.post('/api/ui/documents/{did}/retry', dependencies=UI_ONLY)
 def retry_document(did: str):
     with db() as con:
-        row = con.execute('SELECT status FROM documents WHERE id=?', (did,)).fetchone()
+        row = con.execute('SELECT status, parsed_path FROM documents WHERE id=?', (did,)).fetchone()
         if not row:
             raise HTTPException(404, 'Document not found')
         if row['status'] != 'failed':
             raise HTTPException(409, 'Only failed documents can be retried')
-        con.execute("UPDATE documents SET status='uploaded', error=NULL, status_updated_at=NULL WHERE id=?", (did,))
+        status = 'parsed' if row['parsed_path'] else 'uploaded'
+        con.execute('UPDATE documents SET status=?, error=NULL, status_updated_at=NULL WHERE id=?', (status, did))
     return {'ok': True}
 
 @router.delete('/api/ui/documents/{did}', dependencies=UI_ONLY)
@@ -235,7 +245,12 @@ def delete_document(did: str):
         if not row:
             raise HTTPException(404, 'Document not found')
         if row['status'] in BUSY:
-            raise HTTPException(409, 'This document is being parsed. Delete it after it finishes.')
+            raise HTTPException(409, 'This document is still being processed. Delete it after it finishes.')
+        try:
+            from bettercallrag.graph.graph_store import delete_document_graph
+            delete_document_graph(did)
+        except Exception as exc:
+            raise HTTPException(503, f'Could not remove this document from the knowledge graph ({exc.__class__.__name__}). Is Neo4j running?')
         con.execute('DELETE FROM documents WHERE id=?', (did,))
     shutil.rmtree(UPLOADS / did, ignore_errors=True)
     shutil.rmtree(PARSED / did, ignore_errors=True)

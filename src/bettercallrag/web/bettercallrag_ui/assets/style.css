@@ -8,3 +8,4 @@ html.light .status.st-parsed{color:var(--green)}
 .status.st-failed{color:var(--danger)}
 td .error{font-size:12px;white-space:normal;max-width:360px}
 .content:has(.graph-frame){max-width:none;padding:12px 16px}.graph-frame{display:block;width:100%;height:calc(100vh - 200px);min-height:520px;border:1px solid var(--line);border-radius:9px;background:var(--panel)}
+.status.st-graphing{color:var(--accent)}.status.st-ready{color:#3fb871}html.light .status.st-ready{color:var(--green)}#rows .hint{display:none}

@@ -49,8 +49,13 @@ def normalize(term):
     return norm, name
 
 
-def _find_json(text):
-    dec, found, i = json.JSONDecoder(), None, (text or "").find("{")
+def _repair(text):
+    text = re.sub(r'\\(?!["\\/bfnrtu])', r'\\\\', text)
+    return re.sub(r',\s*([}\]])', r'\1', text)
+
+
+def _scan_json(text):
+    dec, found, i = json.JSONDecoder(strict=False), None, (text or "").find("{")
     while i >= 0:
         try:
             obj, end = dec.raw_decode(text[i:])
@@ -62,6 +67,13 @@ def _find_json(text):
         except ValueError:
             pass
         i = text.find("{", i + 1)
+    return found
+
+
+def _find_json(text):
+    found = _scan_json(text)
+    if found is None:
+        found = _scan_json(_repair(text or ""))
     if found is None:
         raise ValueError("no JSON object found in the model's answer")
     return found

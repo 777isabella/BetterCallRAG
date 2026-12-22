@@ -18,6 +18,7 @@ def driver():
         auth=(os.environ['NEO4J_USERNAME'], os.environ['NEO4J_PASSWORD']),
         connection_timeout=5,
         max_transaction_retry_time=5,
+        notifications_min_severity='OFF',
     )
     ensure_schema(d)
     return d
