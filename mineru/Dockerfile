@@ -16,6 +16,7 @@ RUN apt-get update && \
 # Install the exact MinerU release.
 RUN python3 -m pip install --no-cache-dir \
     "mineru[torch]==4.3.0" \
+    "transformers>=5.10.1,<5.23.0" \
     --break-system-packages
 
 ENTRYPOINT ["mineru-kit"]

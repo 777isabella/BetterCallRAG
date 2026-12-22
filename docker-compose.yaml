@@ -166,8 +166,8 @@ services:
     environment:
       MINERU_MODEL_SOURCE: local
       MINERU_MODEL_SMALL_BACKEND: torch
-      MINERU_MODEL_VLM_ENGINE: llama-cpp
-      MINERU_LLAMA_CPP_BACKEND: cpu
+      MINERU_MODEL_VLM_ENGINE: vllm
+      MINERU_VIRTUAL_VRAM_SIZE: "20"
       MINERU_TELEMETRY_DISABLED: "1"
 
     volumes:
@@ -186,14 +186,14 @@ services:
         if ! mineru-kit models verify \
           --tier standard \
           --small-backend torch \
-          --vlm-engine llama-cpp; then
+          --vlm-engine vllm; then
 
           echo "MinerU models incomplete. Downloading required resources..."
 
           mineru-kit models download \
             --tier standard \
             --small-backend torch \
-            --vlm-engine llama-cpp
+            --vlm-engine vllm
         fi
 
         echo "Verifying MinerU models..."
@@ -201,14 +201,15 @@ services:
         mineru-kit models verify \
           --tier standard \
           --small-backend torch \
-          --vlm-engine llama-cpp
+          --vlm-engine vllm
 
         echo "Models ready. Starting MinerU API..."
 
         exec mineru-kit api-server \
           --host 0.0.0.0 \
           --port 8000 \
-          --tier standard
+          --tier standard \
+          --preload-models
 
     ipc: host
 
